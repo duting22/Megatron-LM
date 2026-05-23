@@ -146,6 +146,35 @@ def test_constructor_allocates_local_buffer(setup: DistributedSetup):
 
 
 @pytest.mark.distributed
+def test_release_and_reallocate_storage_preserves_buffer_views(setup: DistributedSetup):
+    """DBuffer storage can be released and reallocated without replacing existing views."""
+    mesh = init_device_mesh(setup.device.type, (setup.world_size,))
+    buffer = DBuffer(
+        mesh=mesh,
+        placements=[Replicate()],
+        tensor_shapes=[torch.Size((4, 4))],
+        dtype=torch.float32,
+        device=setup.device,
+    )
+    tensor_view = buffer.get_tensor(0)
+    buffer_data_ptr = buffer.local_buffer.data_ptr()
+    tensor_view_data_ptr = tensor_view.data_ptr()
+
+    buffer.release_storage()
+    assert buffer.local_buffer.untyped_storage().nbytes() == 0
+
+    buffer.reallocate_storage()
+    assert (
+        buffer.local_buffer.untyped_storage().nbytes()
+        == buffer.local_buffer.numel() * buffer.local_buffer.element_size()
+    )
+    assert buffer.local_buffer.data_ptr() == buffer_data_ptr
+    assert tensor_view.data_ptr() == tensor_view_data_ptr
+    buffer.local_buffer.fill_(7.0)
+    torch.testing.assert_close(tensor_view, torch.full_like(tensor_view, 7.0))
+
+
+@pytest.mark.distributed
 def test_replicate_get_tensor_and_dtensor(setup: DistributedSetup):
     """Replicated DBuffer returns full local tensors and replicated DTensors."""
     mesh = init_device_mesh(setup.device.type, (setup.world_size,))
@@ -187,6 +216,27 @@ def test_flat_allgather_round_trip(setup: DistributedSetup):
 
     assert replicated_buffer.layout == layout
     _assert_dbuffer_contains_tensors(replicated_buffer, tensors)
+
+
+@pytest.mark.distributed
+def test_flat_fully_allgather_into_existing_buffer(setup: DistributedSetup):
+    """Flat buffers can fully all-gather directly into a preallocated replicated buffer."""
+    mesh = init_device_mesh(setup.device.type, (setup.world_size,))
+    tensors = _same_tensors_on_all_ranks(setup.device)
+    flat_buffer = DBuffer.distribute_tensors(tensors, mesh, [Flat()])
+    destination = DBuffer(
+        mesh=mesh,
+        placements=[Replicate()],
+        tensor_shapes=flat_buffer.layout.tensor_shapes,
+        dtype=flat_buffer.local_buffer.dtype,
+        device=flat_buffer.local_buffer.device,
+    )
+    destination_data_ptr = destination.local_buffer.data_ptr()
+
+    flat_buffer.fully_allgather_into(destination)
+
+    assert destination.local_buffer.data_ptr() == destination_data_ptr
+    _assert_dbuffer_contains_tensors(destination, tensors)
 
 
 @pytest.mark.distributed
