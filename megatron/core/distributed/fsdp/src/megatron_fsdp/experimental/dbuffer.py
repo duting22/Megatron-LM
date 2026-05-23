@@ -255,6 +255,20 @@ class DBuffer:
         self.offset, local_numel = self.layout.get_local_range(self.mesh, self.placements)
         self.local_buffer = torch.empty(local_numel, dtype=dtype, device=device)
 
+    def reallocate_storage(self) -> None:
+        """Restore the local flat buffer's backing storage to its logical size."""
+        self._resize_storage(self.local_buffer.numel())
+
+    def release_storage(self) -> None:
+        """Release local flat-buffer storage without replacing the Storage object."""
+        # Autograd may save views that share this Storage object. Resizing the
+        # existing Storage releases the allocation while preserving those aliases
+        # for a later reallocate_storage().
+        self._resize_storage(0)
+
+    def _resize_storage(self, numel: int) -> None:
+        self.local_buffer.untyped_storage().resize_(numel * self.local_buffer.element_size())
+
     @classmethod
     def distribute_tensors(
         cls, tensors: Sequence[torch.Tensor], mesh: DeviceMesh, placements: Sequence[Placement]
@@ -344,6 +358,52 @@ class DBuffer:
             )
         return buffer
 
+    def fully_allgather_into(self, destination: "DBuffer") -> None:
+        """All-gather all Flat placements into an existing fully replicated buffer."""
+        if destination.mesh != self.mesh:
+            raise ValueError(
+                "fully_allgather_into() requires source and destination to use the same mesh."
+            )
+        if destination.layout != self.layout:
+            raise ValueError("fully_allgather_into() requires source and destination layouts to match.")
+        if destination.local_buffer.dtype != self.local_buffer.dtype:
+            raise ValueError("fully_allgather_into() requires source and destination dtypes to match.")
+        if destination.local_buffer.device != self.local_buffer.device:
+            raise ValueError("fully_allgather_into() requires source and destination devices to match.")
+        expected_placements = tuple(Replicate() for _ in range(self.mesh.ndim))
+        if destination.placements != expected_placements:
+            raise ValueError(
+                f"fully_allgather_into() expected destination placements {expected_placements}, "
+                f"got {destination.placements}."
+            )
+
+        flat_axis: int | None = None
+        for axis, placement in enumerate(self.placements):
+            if isinstance(placement, Flat):
+                if flat_axis is not None:
+                    raise ValueError(
+                        "fully_allgather_into() requires exactly one Flat source placement, "
+                        f"got {self.placements}."
+                )
+                flat_axis = axis
+                continue
+            if not isinstance(placement, Replicate):
+                raise NotImplementedError(
+                    "fully_allgather_into() only supports Flat and Replicate source placements, "
+                    f"got axis {axis}: {placement!r}."
+                )
+        if flat_axis is None:
+            raise ValueError(
+                "fully_allgather_into() requires exactly one Flat source placement, "
+                f"got {self.placements}."
+            )
+
+        dist.all_gather_into_tensor(
+            output_tensor=destination.local_buffer,
+            input_tensor=self.local_buffer,
+            group=self.mesh.get_group(flat_axis),
+        )
+
     def allgather(self, mesh_axis: MeshAxis) -> "DBuffer":
         """All-gather a Flat axis into Replicate placement."""
         axis = _axis_index(self.mesh, mesh_axis)
@@ -353,7 +413,7 @@ class DBuffer:
         placements = list(self.placements)
         placements[axis] = Replicate()
         _validate_placements(placements)
-        buffer = DBuffer(
+        destination = DBuffer(
             mesh=self.mesh,
             placements=placements,
             tensor_shapes=self.layout.tensor_shapes,
@@ -361,11 +421,11 @@ class DBuffer:
             device=self.local_buffer.device,
         )
         dist.all_gather_into_tensor(
-            output_tensor=buffer.local_buffer,
+            output_tensor=destination.local_buffer,
             input_tensor=self.local_buffer,
             group=self.mesh.get_group(axis),
         )
-        return buffer
+        return destination
 
     def allreduce(self, mesh_axis: MeshAxis) -> "DBuffer":
         """All-reduce a Partial axis into Replicate placement."""
@@ -375,16 +435,16 @@ class DBuffer:
 
         placements = list(self.placements)
         placements[axis] = Replicate()
-        buffer = DBuffer(
+        destination = DBuffer(
             mesh=self.mesh,
             placements=placements,
             tensor_shapes=self.layout.tensor_shapes,
             dtype=self.local_buffer.dtype,
             device=self.local_buffer.device,
         )
-        buffer.local_buffer.copy_(self.local_buffer)
-        dist.all_reduce(buffer.local_buffer, op=dist.ReduceOp.SUM, group=self.mesh.get_group(axis))
-        return buffer
+        destination.local_buffer.copy_(self.local_buffer)
+        dist.all_reduce(destination.local_buffer, op=dist.ReduceOp.SUM, group=self.mesh.get_group(axis))
+        return destination
 
     def reduce_scatter(self, mesh_axis: MeshAxis, new_placement: Placement) -> "DBuffer":
         """Reduce-scatter a Partial axis into ``new_placement``."""
@@ -397,7 +457,7 @@ class DBuffer:
         placements = list(self.placements)
         placements[axis] = new_placement
         _validate_placements(placements)
-        buffer = DBuffer(
+        destination = DBuffer(
             mesh=self.mesh,
             placements=placements,
             tensor_shapes=self.layout.tensor_shapes,
@@ -405,12 +465,12 @@ class DBuffer:
             device=self.local_buffer.device,
         )
         dist.reduce_scatter_tensor(
-            output=buffer.local_buffer,
+            output=destination.local_buffer,
             input=self.local_buffer,
             op=dist.ReduceOp.SUM,
             group=self.mesh.get_group(axis),
         )
-        return buffer
+        return destination
 
     def scatter(self, mesh_axis: MeshAxis, new_placement: Placement) -> "DBuffer":
         """Locally chunk a Replicate axis into ``new_placement``."""
@@ -423,23 +483,23 @@ class DBuffer:
         placements = list(self.placements)
         placements[axis] = new_placement
         _validate_placements(placements)
-        buffer = DBuffer(
+        destination = DBuffer(
             mesh=self.mesh,
             placements=placements,
             tensor_shapes=self.layout.tensor_shapes,
             dtype=self.local_buffer.dtype,
             device=self.local_buffer.device,
         )
-        local_buffer_offset = buffer.offset - self.offset
+        local_buffer_offset = destination.offset - self.offset
         if (
             local_buffer_offset < 0
-            or local_buffer_offset + buffer.local_buffer.numel() > self.local_buffer.numel()
+            or local_buffer_offset + destination.local_buffer.numel() > self.local_buffer.numel()
         ):
             raise RuntimeError("scatter() destination is not contained in the source local buffer.")
-        buffer.local_buffer.copy_(
-            self.local_buffer.narrow(0, local_buffer_offset, buffer.local_buffer.numel())
+        destination.local_buffer.copy_(
+            self.local_buffer.narrow(0, local_buffer_offset, destination.local_buffer.numel())
         )
-        return buffer
+        return destination
 
     def get_tensor(self, index: int) -> torch.Tensor:
         """Return this rank's local view for logical tensor ``index``.
