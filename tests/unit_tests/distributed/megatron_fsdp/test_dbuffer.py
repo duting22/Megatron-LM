@@ -200,6 +200,20 @@ def test_distribute_tensors_moves_inputs_to_mesh_device(setup: DistributedSetup)
 
 
 @pytest.mark.distributed
+def test_distribute_tensors_detaches_and_contiguizes_inputs(setup: DistributedSetup):
+    """distribute_tensors treats input tensors as detached contiguous values."""
+    mesh = init_device_mesh(setup.device.type, (setup.world_size,))
+    parameter = torch.nn.Parameter(torch.arange(12, dtype=torch.float32, device=setup.device).view(3, 4).t())
+
+    buffer = DBuffer.distribute_tensors([parameter], mesh, [Replicate()])
+
+    assert not parameter.is_contiguous()
+    assert buffer.get_tensor(0).is_contiguous()
+    assert not buffer.local_buffer.requires_grad
+    torch.testing.assert_close(buffer.get_tensor(0), parameter.detach().contiguous(), rtol=0, atol=0)
+
+
+@pytest.mark.distributed
 def test_flat_allgather_round_trip(setup: DistributedSetup):
     """Flat buffers round-trip through all-gather as contiguous tensor fragments."""
     mesh = init_device_mesh(setup.device.type, (setup.world_size,))
@@ -219,8 +233,8 @@ def test_flat_allgather_round_trip(setup: DistributedSetup):
 
 
 @pytest.mark.distributed
-def test_flat_fully_allgather_into_existing_buffer(setup: DistributedSetup):
-    """Flat buffers can fully all-gather directly into a preallocated replicated buffer."""
+def test_flat_allgather_into_existing_buffer(setup: DistributedSetup):
+    """Flat buffers can all-gather directly into a preallocated replicated buffer."""
     mesh = init_device_mesh(setup.device.type, (setup.world_size,))
     tensors = _same_tensors_on_all_ranks(setup.device)
     flat_buffer = DBuffer.distribute_tensors(tensors, mesh, [Flat()])
@@ -233,8 +247,9 @@ def test_flat_fully_allgather_into_existing_buffer(setup: DistributedSetup):
     )
     destination_data_ptr = destination.local_buffer.data_ptr()
 
-    flat_buffer.fully_allgather_into(destination)
+    result = flat_buffer.allgather(0, out=destination)
 
+    assert result is destination
     assert destination.local_buffer.data_ptr() == destination_data_ptr
     _assert_dbuffer_contains_tensors(destination, tensors)
 
@@ -247,9 +262,19 @@ def test_replicate_scatter_round_trip(setup: DistributedSetup):
 
     replicated_buffer = DBuffer.distribute_tensors(tensors, mesh, [Replicate()])
     flat_buffer = replicated_buffer.scatter(0, Flat())
-    redistributed_flat_buffer = replicated_buffer.redistribute([Flat()])
+    redistribute_destination = DBuffer(
+        mesh=mesh,
+        placements=[Flat()],
+        tensor_shapes=replicated_buffer.layout.tensor_shapes,
+        dtype=replicated_buffer.local_buffer.dtype,
+        device=replicated_buffer.local_buffer.device,
+    )
+    redistributed_flat_buffer = replicated_buffer.redistribute(
+        [Flat()], out=redistribute_destination
+    )
 
     assert flat_buffer.placements == (Flat(),)
+    assert redistributed_flat_buffer is redistribute_destination
     assert redistributed_flat_buffer.placements == (Flat(),)
     expected_flat_local_numel = replicated_buffer.layout.size // setup.world_size
     assert flat_buffer.offset == setup.rank * expected_flat_local_numel
@@ -281,6 +306,37 @@ def test_partial_allreduce(setup: DistributedSetup):
 
 
 @pytest.mark.distributed
+def test_partial_allreduce_average(setup: DistributedSetup):
+    """Partial buffers can all-reduce with AVG."""
+    mesh = init_device_mesh(setup.device.type, (setup.world_size,))
+    rank_scale = float(setup.rank + 1)
+    tensors = [
+        torch.full((5, 3), rank_scale, dtype=torch.float32, device=setup.device),
+        torch.full((4,), rank_scale * 10, dtype=torch.float32, device=setup.device),
+    ]
+    partial_buffer = DBuffer.distribute_tensors(
+        tensors, mesh, [Partial(reduce_op=dist.ReduceOp.AVG)]
+    )
+
+    destination = DBuffer(
+        mesh=mesh,
+        placements=[Replicate()],
+        tensor_shapes=partial_buffer.layout.tensor_shapes,
+        dtype=partial_buffer.local_buffer.dtype,
+        device=partial_buffer.local_buffer.device,
+    )
+    replicated_buffer = partial_buffer.allreduce(0, out=destination)
+
+    assert replicated_buffer is destination
+    scale_average = float(setup.world_size + 1) / 2.0
+    expected = [
+        torch.full((5, 3), scale_average, dtype=torch.float32, device=setup.device),
+        torch.full((4,), scale_average * 10, dtype=torch.float32, device=setup.device),
+    ]
+    _assert_dbuffer_contains_tensors(replicated_buffer, expected, exact=False)
+
+
+@pytest.mark.distributed
 def test_partial_reduce_scatter_to_flat(setup: DistributedSetup):
     """Partial buffers reduce-scatter into Flat buffers."""
     mesh = init_device_mesh(setup.device.type, (setup.world_size,))
@@ -292,9 +348,17 @@ def test_partial_reduce_scatter_to_flat(setup: DistributedSetup):
     partial_buffer = DBuffer.distribute_tensors(tensors, mesh, [Partial()])
     layout = partial_buffer.layout
 
-    flat_buffer = partial_buffer.reduce_scatter(0, Flat())
+    destination = DBuffer(
+        mesh=mesh,
+        placements=[Flat()],
+        tensor_shapes=partial_buffer.layout.tensor_shapes,
+        dtype=partial_buffer.local_buffer.dtype,
+        device=partial_buffer.local_buffer.device,
+    )
+    flat_buffer = partial_buffer.reduce_scatter(0, Flat(), out=destination)
     replicated_buffer = flat_buffer.allgather(0)
 
+    assert flat_buffer is destination
     assert flat_buffer.placements == (Flat(),)
     assert flat_buffer.layout == layout
     assert replicated_buffer.layout == layout
@@ -302,6 +366,34 @@ def test_partial_reduce_scatter_to_flat(setup: DistributedSetup):
     expected_tensors = [
         torch.full((5, 3), scale_sum, dtype=torch.float32, device=setup.device),
         torch.full((4,), scale_sum * 10, dtype=torch.float32, device=setup.device),
+    ]
+    _assert_dbuffer_contains_tensors(replicated_buffer, expected_tensors, exact=False)
+
+
+@pytest.mark.distributed
+def test_partial_reduce_scatter_to_flat_average(setup: DistributedSetup):
+    """Partial buffers can reduce-scatter with AVG."""
+    mesh = init_device_mesh(setup.device.type, (setup.world_size,))
+    rank_scale = float(setup.rank + 1)
+    tensors = [
+        torch.full((5, 3), rank_scale, dtype=torch.float32, device=setup.device),
+        torch.full((4,), rank_scale * 10, dtype=torch.float32, device=setup.device),
+    ]
+    partial_buffer = DBuffer.distribute_tensors(
+        tensors, mesh, [Partial(reduce_op=dist.ReduceOp.AVG)]
+    )
+    layout = partial_buffer.layout
+
+    flat_buffer = partial_buffer.reduce_scatter(0, Flat())
+    replicated_buffer = flat_buffer.allgather(0)
+
+    assert flat_buffer.placements == (Flat(),)
+    assert flat_buffer.layout == layout
+    assert replicated_buffer.layout == layout
+    scale_average = float(setup.world_size + 1) / 2.0
+    expected_tensors = [
+        torch.full((5, 3), scale_average, dtype=torch.float32, device=setup.device),
+        torch.full((4,), scale_average * 10, dtype=torch.float32, device=setup.device),
     ]
     _assert_dbuffer_contains_tensors(replicated_buffer, expected_tensors, exact=False)
 
@@ -382,8 +474,8 @@ def test_2d_mesh_shards_across_all_ranks(setup: DistributedSetup):
 
 
 @pytest.mark.distributed
-def test_2d_mesh_flat_flat_redistribute_to_replicate_replicate(setup: DistributedSetup):
-    """Redistribute composes all-gathers across both Flat axes."""
+def test_2d_mesh_flat_flat_redistribute_one_axis(setup: DistributedSetup):
+    """Redistribute supports one placement change on a 2D mesh."""
     if setup.world_size < 4 or setup.world_size % 2 != 0:
         pytest.skip("2D DBuffer test requires an even world size of at least 4.")
 
@@ -394,8 +486,15 @@ def test_2d_mesh_flat_flat_redistribute_to_replicate_replicate(setup: Distribute
     flat_flat_buffer = DBuffer.distribute_tensors(tensors, mesh, [Flat(), Flat()])
     layout = flat_flat_buffer.layout
 
-    replicated_buffer = flat_flat_buffer.redistribute([Replicate(), Replicate()])
+    outer_replicated_buffer = flat_flat_buffer.redistribute([Replicate(), Flat()])
+    replicated_buffer = outer_replicated_buffer.allgather("dp_inner")
 
+    assert outer_replicated_buffer.placements == (Replicate(), Flat())
+    assert outer_replicated_buffer.layout == layout
+    expected_inner_axis_shard_numel = layout.size // mesh.size("dp_inner")
+    expected_offset = mesh.get_local_rank("dp_inner") * expected_inner_axis_shard_numel
+    assert outer_replicated_buffer.offset == expected_offset
+    assert outer_replicated_buffer.local_buffer.numel() == expected_inner_axis_shard_numel
     assert replicated_buffer.placements == (Replicate(), Replicate())
     assert replicated_buffer.layout == layout
     assert replicated_buffer.offset == 0
