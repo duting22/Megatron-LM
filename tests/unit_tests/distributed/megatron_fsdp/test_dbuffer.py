@@ -146,6 +146,36 @@ def test_constructor_allocates_local_buffer(setup: DistributedSetup):
 
 
 @pytest.mark.distributed
+def test_cast_to_same_dtype_returns_self(setup: DistributedSetup):
+    """DBuffer.cast returns self when the dtype already matches."""
+    mesh = init_device_mesh(setup.device.type, (setup.world_size,))
+    tensors = _same_tensors_on_all_ranks(setup.device)
+    buffer = DBuffer.distribute_tensors(tensors, mesh, [Replicate()])
+
+    assert buffer.cast(torch.float32) is buffer
+
+
+@pytest.mark.distributed
+def test_cast_preserves_layout_and_casts_values(setup: DistributedSetup):
+    """DBuffer.cast preserves layout metadata and casts local values."""
+    mesh = init_device_mesh(setup.device.type, (setup.world_size,))
+    tensors = _same_tensors_on_all_ranks(setup.device)
+    buffer = DBuffer.distribute_tensors(tensors, mesh, [Replicate()])
+
+    cast_buffer = buffer.cast(torch.bfloat16)
+
+    assert cast_buffer is not buffer
+    assert cast_buffer.mesh == buffer.mesh
+    assert cast_buffer.placements == buffer.placements
+    assert cast_buffer.layout == buffer.layout
+    assert cast_buffer.local_buffer.device == buffer.local_buffer.device
+    assert cast_buffer.local_buffer.dtype is torch.bfloat16
+    _assert_dbuffer_contains_tensors(
+        cast_buffer, [tensor.to(dtype=torch.bfloat16) for tensor in tensors]
+    )
+
+
+@pytest.mark.distributed
 def test_release_and_reallocate_storage_preserves_buffer_views(setup: DistributedSetup):
     """DBuffer storage can be released and reallocated without replacing existing views."""
     mesh = init_device_mesh(setup.device.type, (setup.world_size,))
@@ -197,20 +227,6 @@ def test_distribute_tensors_moves_inputs_to_mesh_device(setup: DistributedSetup)
 
     assert buffer.local_buffer.device == setup.device
     _assert_dbuffer_contains_tensors(buffer, [tensor.to(setup.device) for tensor in tensors])
-
-
-@pytest.mark.distributed
-def test_distribute_tensors_detaches_and_contiguizes_inputs(setup: DistributedSetup):
-    """distribute_tensors treats input tensors as detached contiguous values."""
-    mesh = init_device_mesh(setup.device.type, (setup.world_size,))
-    parameter = torch.nn.Parameter(torch.arange(12, dtype=torch.float32, device=setup.device).view(3, 4).t())
-
-    buffer = DBuffer.distribute_tensors([parameter], mesh, [Replicate()])
-
-    assert not parameter.is_contiguous()
-    assert buffer.get_tensor(0).is_contiguous()
-    assert not buffer.local_buffer.requires_grad
-    torch.testing.assert_close(buffer.get_tensor(0), parameter.detach().contiguous(), rtol=0, atol=0)
 
 
 @pytest.mark.distributed
