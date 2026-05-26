@@ -290,7 +290,9 @@ class DBuffer:
                 tensor.to(mesh.device_type)
                 if tensor.device.type != mesh.device_type and not tensor.is_meta
                 else tensor
-            ).detach().contiguous()
+            )
+            .detach()
+            .contiguous()
             for tensor in tensors
         )
         if not tensors:
@@ -353,6 +355,21 @@ class DBuffer:
         if out.local_buffer.device != self.local_buffer.device:
             raise ValueError("out device must match the source device.")
         return out
+
+    def cast(self, dtype: torch.dtype) -> "DBuffer":
+        """Return this buffer with the same layout and placements in ``dtype``."""
+        if self.local_buffer.dtype == dtype:
+            return self
+
+        destination = DBuffer(
+            mesh=self.mesh,
+            placements=self.placements,
+            tensor_shapes=self.layout.tensor_shapes,
+            dtype=dtype,
+            device=self.local_buffer.device,
+        )
+        destination.local_buffer.copy_(self.local_buffer)
+        return destination
 
     def redistribute(
         self, new_placements: Sequence[Placement], *, out: "DBuffer | None" = None
@@ -443,11 +460,7 @@ class DBuffer:
         return destination
 
     def reduce_scatter(
-        self,
-        mesh_axis: MeshAxis,
-        new_placement: Placement,
-        *,
-        out: "DBuffer | None" = None,
+        self, mesh_axis: MeshAxis, new_placement: Placement, *, out: "DBuffer | None" = None
     ) -> "DBuffer":
         """Reduce-scatter a Partial axis into ``new_placement``."""
         axis = _axis_index(self.mesh, mesh_axis)
@@ -470,11 +483,7 @@ class DBuffer:
         return destination
 
     def scatter(
-        self,
-        mesh_axis: MeshAxis,
-        new_placement: Placement,
-        *,
-        out: "DBuffer | None" = None,
+        self, mesh_axis: MeshAxis, new_placement: Placement, *, out: "DBuffer | None" = None
     ) -> "DBuffer":
         """Locally chunk a Replicate axis into ``new_placement``."""
         axis = _axis_index(self.mesh, mesh_axis)
