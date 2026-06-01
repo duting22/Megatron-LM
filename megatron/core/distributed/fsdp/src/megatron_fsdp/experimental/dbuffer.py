@@ -84,11 +84,12 @@ def _pad_to_multiple(value: int, multiple: int) -> int:
 
 def _axis_index(mesh: DeviceMesh, axis: MeshAxis) -> int:
     if isinstance(axis, int):
-        if axis < 0:
-            axis += mesh.ndim
-        if axis < 0 or axis >= mesh.ndim:
+        axis_index = axis
+        if axis_index < 0:
+            axis_index += mesh.ndim
+        if axis_index < 0 or axis_index >= mesh.ndim:
             raise ValueError(f"Mesh axis {axis} is out of bounds for mesh ndim {mesh.ndim}.")
-        return axis
+        return axis_index
 
     dim_names = mesh.mesh_dim_names
     if dim_names is None or axis not in dim_names:
