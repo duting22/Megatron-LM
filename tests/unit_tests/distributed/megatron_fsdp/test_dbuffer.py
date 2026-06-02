@@ -46,9 +46,6 @@ def setup() -> Iterator[DistributedSetup]:
 
     yield DistributedSetup(rank=rank, world_size=world_size, device=device)
 
-    if dist.is_initialized():
-        dist.destroy_process_group()
-
 
 def _same_tensors_on_all_ranks(device: torch.device) -> list[torch.Tensor]:
     return [
