@@ -162,10 +162,6 @@ class TransformerConfig(ModelParallelConfig):
     """Projection weights dimension in multi-head attention. This is set to hidden_size //
     num_attention_heads if not provided."""
 
-    global_kv_channels: Optional[int] = None
-    """Projection weights dimension per attention head for full-attention layers.
-    When None, full-attention layers use kv_channels."""
-
     num_global_query_groups: Optional[int] = None
     """Number of query groups for full-attention layers. When None, full-attention layers use
     num_query_groups."""
@@ -238,38 +234,8 @@ class TransformerConfig(ModelParallelConfig):
     - An integer N: Represents a (N-1):1 ratio, one full attention layer after (N-1) SWA layers.
     - A list that defines a custom pattern, e.g.: [1,1,1,1,0,0,0,0], where 1 represents SWA. """
 
-    sliding_window_rope_base: Optional[float] = None
-    """RoPE theta for sliding-window attention layers."""
-
-    full_attention_rope_base: Optional[float] = None
-    """RoPE theta for full-attention layers."""
-
-    full_attention_rope_partial_factor: float = 1.0
-    """Fraction of head_dim to rotate in full-attention layers."""
-
-    per_layer_embed_vocab_size: int = 0
-    """Vocabulary size of the per-layer embedding table. Default 0 disables it."""
-
-    per_layer_embed_dim: int = 0
-    """Dimension of each layer's per-layer embedding vector."""
-
     scale_embeddings_by_hidden_size: bool = False
     """Scale token embeddings by sqrt(hidden_size)."""
-
-    num_kv_shared_layers: int = 0
-    """Number of final layers that reuse K/V states from previous layers."""
-
-    attention_k_eq_v: bool = False
-    """Whether full-attention layers use the K projection as V."""
-
-    enable_moe_block: bool = False
-    """Whether decoder layers include the optional parallel MoE branch."""
-
-    moe_intermediate_size: Optional[int] = None
-    """Intermediate size for optional MoE experts."""
-
-    top_k_experts: int = 1
-    """Number of experts selected by the optional MoE router."""
 
     normalization: Literal['LayerNorm', 'RMSNorm'] = "LayerNorm"
     """Which norm to use for normalization layers, valid options are `LayerNorm` and `RMSNorm`."""
