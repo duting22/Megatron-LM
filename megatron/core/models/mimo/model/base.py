@@ -2,7 +2,7 @@
 
 import logging
 import warnings
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 import torch
 
@@ -77,8 +77,12 @@ class MimoModel(MegatronModule):
         max_seq_len = mimo_config.language_model_spec.params.get('max_sequence_length', 4096)
 
         self.partition_adapter: Optional[PartitionAdapter] = None
-        # Create partition adapter only if parallelism is enabled
-        if language_config.context_parallel_size > 1 or language_config.sequence_parallel:
+        # Create the partition adapter only on ranks that own the language module and
+        # only when CP or SP is enabled. Encoder-only ranks never shard for the LM, and
+        # building the adapter there would read process groups they do not participate in.
+        if self.role.has_language_module and (
+            language_config.context_parallel_size > 1 or language_config.sequence_parallel
+        ):
             partition_config = PartitionConfig.from_mp_config(
                 mp=language_config,
                 max_seq_len=max_seq_len,
@@ -307,10 +311,26 @@ class MimoModel(MegatronModule):
         else:
             position_ids_text = position_ids[batch_idx, seq_idx].unsqueeze(0)
 
-        text_embeddings = (
-            unwrap_model(self.language_model)
-            .embedding(input_ids=input_ids_text, position_ids=position_ids_text)
-            .squeeze(1)
+        embedding_layer = unwrap_model(self.language_model).embedding
+        # MIMO scatters the *combined* embeddings for sequence parallelism in
+        # PartitionAdapter. If the language embedding also scattered here, the flat
+        # text tokens would be split across TP ranks before alignment, corrupting the
+        # combined sequence. Require the embedding scatter to be disabled in that case.
+        if (
+            self.partition_adapter is not None
+            and self.partition_adapter.cfg.seq_parallel
+            and getattr(embedding_layer, 'scatter_to_sequence_parallel', False)
+        ):
+            raise RuntimeError(
+                "MIMO sequence parallelism requires the language embedding scatter to be "
+                "disabled; pass scatter_embedding_sequence_parallel=False when constructing "
+                "the language model."
+            )
+
+        text_embeddings = embedding_layer(
+            input_ids=input_ids_text, position_ids=position_ids_text
+        ).squeeze(
+            1
         )  # Shape: [num_text_tokens, hidden_dim]
         return text_embeddings
 
@@ -382,11 +402,8 @@ class MimoModel(MegatronModule):
                 return self._forward_encoders(input_ids, modality_inputs, input_tensors), loss_mask
 
             if self.role.has_language_module:
-                return (
-                    self._forward_language_module(
-                        input_ids, position_ids, attention_mask, labels, input_tensors
-                    ),
-                    loss_mask,
+                return self._forward_language_module(
+                    input_ids, position_ids, attention_mask, loss_mask, labels, input_tensors
                 )
 
             raise RuntimeError(f"Rank has no modules assigned in role: {self.role}")
@@ -497,25 +514,83 @@ class MimoModel(MegatronModule):
             requires_grad=True,
         )
 
+    def _shard_language_inputs(
+        self,
+        embeddings: Optional[torch.Tensor],
+        labels: Optional[torch.Tensor],
+        loss_mask: Optional[torch.Tensor],
+        packed_seq_params: Optional[PackedSeqParams] = None,
+    ) -> Tuple[
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
+        Optional[PackedSeqParams],
+    ]:
+        """Apply CP/SP sharding and return language-model-layout embeddings.
+
+        ``embeddings`` arrive in (S, B, H) layout (the layout produced by
+        :meth:`align_embeddings_by_token_positions` and consumed by the language
+        model). The partition adapter shards in batch-first layout, so the tensor
+        is transposed to (B, S, H) on the way in and returned in (S/(cp*tp), B, H)
+        language-model layout. When no adapter is active the embeddings are passed
+        through unchanged.
+
+        Note:
+            The partition adapter does not handle a dense ``[B, S]``
+            ``attention_mask``. Under context parallelism the hidden states are
+            CP-local, so a dense mask would no longer line up with the sequence;
+            MIMO relies on causal masking or ``packed_seq_params`` (packed/THD)
+            instead. The attention mask is therefore not threaded through this
+            helper.
+
+        Args:
+            embeddings: Combined embeddings in (S, B, H) layout, or ``None`` on
+                non-first pipeline stages.
+            labels: Labels in (B, S) layout.
+            loss_mask: Loss mask in (B, S) layout.
+            packed_seq_params: Packed sequence parameters.
+
+        Returns:
+            Tuple of (embeddings, labels, loss_mask, packed_seq_params) with CP/SP
+            applied. Embeddings are in (S/(cp*tp), B, H) layout.
+        """
+        if self.partition_adapter is None:
+            return embeddings, labels, loss_mask, packed_seq_params
+
+        # shard() consumes batch-first (B, S, H) embeddings and returns them in
+        # (S/(cp*tp), B, H) language-model layout.
+        if embeddings is not None:
+            embeddings = embeddings.transpose(0, 1).contiguous()  # [S, B, H] -> [B, S, H]
+
+        return self.partition_adapter.shard(
+            embeddings=embeddings,
+            labels=labels,
+            loss_mask=loss_mask,
+            packed_seq_params=packed_seq_params,
+        )
+
     def _forward_language_module(
         self,
         input_ids: torch.Tensor,
         position_ids: Optional[torch.Tensor],
         attention_mask: Optional[torch.Tensor],
+        loss_mask: Optional[torch.Tensor],
         labels: Optional[torch.Tensor],
         input_tensors: Optional[Dict[str, torch.Tensor]],
-    ) -> torch.Tensor:
+    ) -> Tuple[Any, Optional[torch.Tensor]]:
         """Forward pass for language module on this rank.
 
         Args:
             input_ids: Token IDs
             position_ids: Position IDs
             attention_mask: Attention mask
+            loss_mask: Loss mask for per-token loss normalization
             labels: Labels for loss computation
             input_tensors: Hidden states or embeddings from previous stage
 
         Returns:
-            Language model output (hidden states, logits, or loss depending on stage)
+            Tuple of (language model output, possibly CP-sharded loss mask). The
+            output is hidden states, logits, or loss depending on the stage.
         """
         lang_name = MIMO_LANGUAGE_MODULE_KEY
 
@@ -534,11 +609,16 @@ class MimoModel(MegatronModule):
             )
             modality_embeddings["text"] = text_embeddings
 
-            # Combine all embeddings
+            # Combine all embeddings ([S, B, H])
             combined_embeddings = self.align_embeddings_by_token_positions(
                 modality_embeddings=modality_embeddings,
                 input_ids=input_ids,
                 special_token_ids=self.special_token_ids,
+            )
+
+            # Apply CP/SP sharding; combined_embeddings returns in [S/(cp*tp), B, H].
+            combined_embeddings, labels, loss_mask, _ = self._shard_language_inputs(
+                embeddings=combined_embeddings, labels=labels, loss_mask=loss_mask
             )
 
             lm_output = self.language_model(
@@ -552,7 +632,13 @@ class MimoModel(MegatronModule):
                 attention_mask=attention_mask,
             )
         else:
-            # Non-first stage: receive hidden states from previous LM stage
+            # Non-first stage: receive hidden states from previous LM stage.
+            # Labels/loss_mask still need CP sharding so the loss on the last stage
+            # lines up with the CP-local hidden states.
+            _, labels, loss_mask, _ = self._shard_language_inputs(
+                embeddings=None, labels=labels, loss_mask=loss_mask
+            )
+
             hidden_states = input_tensors.get(lang_name) if input_tensors else None
 
             # Set input tensor on language model for PP (unwrap DDP to reach GPTModel)
@@ -573,9 +659,9 @@ class MimoModel(MegatronModule):
 
         # Key output for non-last stages so schedule can route to next LM stage
         if not self.role.is_last_stage(lang_name):
-            return {lang_name: lm_output}
+            return {lang_name: lm_output}, loss_mask
 
-        return lm_output
+        return lm_output, loss_mask
 
     def _build_colocated_communicators(self):
         grid_map = self.mimo_config.module_to_grid_map
@@ -679,25 +765,15 @@ class MimoModel(MegatronModule):
         )
         logger.debug(f"Combined embeddings shape: {combined_embeddings.shape}")
 
-        # 3. If sharding is needed, apply PartitionAdapter.
-        # combined_embeddings is [S, B, H]; transpose to [B, S, H] for shard() which expects
-        # batch-first layout (required by get_batch_on_this_cp_rank). After CP sharding each
-        # rank holds [B, S/cp, H]; transpose back to [S/cp, B, H] for the language model.
-        if self.partition_adapter is not None:
-            combined_embeddings = combined_embeddings.transpose(0, 1).contiguous()  # [B, S, H]
-            combined_embeddings, labels, loss_mask, _, packed_seq_params = (
-                self.partition_adapter.shard(
-                    embeddings=combined_embeddings,
-                    labels=labels,
-                    loss_mask=loss_mask,
-                    attention_mask=attention_mask,
-                    packed_seq_params=packed_seq_params,
-                )
-            )
-            # shard() returns embeddings in [B, S/cp, H]; transpose to [S/cp, B, H]
-            # which is what the language model expects.
-            if combined_embeddings is not None:
-                combined_embeddings = combined_embeddings.transpose(0, 1).contiguous()
+        # 3. If sharding is needed, apply PartitionAdapter. combined_embeddings is
+        # [S, B, H]; the helper transposes to [B, S, H] for the adapter (CP requires
+        # batch-first), applies CP/SP, and returns [S/(cp*tp), B, H] for the LM.
+        combined_embeddings, labels, loss_mask, packed_seq_params = self._shard_language_inputs(
+            embeddings=combined_embeddings,
+            labels=labels,
+            loss_mask=loss_mask,
+            packed_seq_params=packed_seq_params,
+        )
 
         # 5. Forward pass through language model
         lm_output = self.language_model(
