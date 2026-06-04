@@ -289,6 +289,10 @@ class TopKRouter(Router):
         """
         return [self.tp_group, self.cp_group]
 
+    def _get_tp_cp_size(self):
+        """Return the effective TP x CP group size for the current CP group."""
+        return self.tp_group.size() * self.cp_group.size()
+
     def _apply_aux_loss(
         self,
         probs: torch.Tensor,
@@ -513,7 +517,7 @@ class TopKRouter(Router):
                 valid_token_count if valid_token_count is not None else activation.shape[0]
             )
             activation = MoEAuxLossAutoScaler.apply(
-                activation, aux_loss * num_local_tokens * self.tp_cp_group.size()
+                activation, aux_loss * num_local_tokens * self._get_tp_cp_size()
             )
         else:
             activation = MoEAuxLossAutoScaler.apply(activation, aux_loss)
@@ -555,7 +559,7 @@ class TopKRouter(Router):
                     (~padding_mask).sum() if padding_mask is not None else logits.shape[0]
                 )
                 logits = MoEAuxLossAutoScaler.apply(
-                    logits, z_loss * num_local_tokens * self.tp_cp_group.size()
+                    logits, z_loss * num_local_tokens * self._get_tp_cp_size()
                 )
             else:
                 logits = MoEAuxLossAutoScaler.apply(logits, z_loss)
