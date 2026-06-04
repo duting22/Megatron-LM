@@ -2,13 +2,13 @@
 
 import os
 import sys
+import torch
 from functools import partial
 from importlib.metadata import version
-
-import torch
 from packaging.version import Version as PkgVersion
-from saver_base import MegatronCheckpointSaverBase
+
 from schema_core import get_model_schema
+from saver_base import MegatronCheckpointSaverBase
 
 
 def add_arguments(parser):
@@ -39,8 +39,8 @@ class MegatronCheckpointSaverLLM(MegatronCheckpointSaverBase):
             sys.exit(1)
 
         if self.md.model_type == 'GPT':
-            from gpt_builders import gpt_builder
             from model_provider import model_provider
+            from gpt_builders import gpt_builder
             self.model_provider = partial(model_provider, gpt_builder)
             self.margs.model_type = ModelType.encoder_or_decoder
         elif self.md.model_type == 'BERT':
@@ -52,10 +52,9 @@ class MegatronCheckpointSaverLLM(MegatronCheckpointSaverBase):
 
     def receive_model(self):
         # Model schema.
-        transformer_impl = self.margs.transformer_impl
         schema = get_model_schema(
             self.md.model_type,
-            transformer_impl,
+            self.margs.transformer_impl,
             self.margs.num_experts,
             self.margs.expert_model_parallel_size,
         )
