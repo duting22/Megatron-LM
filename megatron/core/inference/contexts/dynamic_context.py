@@ -12,6 +12,17 @@ import torch.nn.functional as F  # type: ignore
 from torch import Tensor  # type: ignore
 
 from megatron.core import parallel_state
+from megatron.core.inference.async_txn import (
+    AsyncDecodeSlot,
+    AsyncDecodeSlotRing,
+    AsyncTxnDiagnostics,
+    AsyncTxnSkipReason,
+    KVBlockLease,
+    RequestRNGStore,
+    StepTxn,
+    TxnRetireQueue,
+    classify_decode_child_launch,
+)
 from megatron.core.inference.batch_dimensions_utils import (
     CUDAGraphBatchDimensionBuilder,
     InferenceBatchDimensions,
@@ -278,6 +289,19 @@ class DynamicInferenceContext(BaseInferenceContext):
 
         # Engine step counter (used for logging, metrics, and event tracking)
         self.step_count = 0
+        self.async_scheduling = inference_config.async_scheduling
+        self.async_txn_diagnostics = AsyncTxnDiagnostics(enabled=self.async_scheduling)
+        self.async_txn_retire_queue = TxnRetireQueue(self.async_txn_diagnostics)
+        self.async_decode_slot_ring: Optional[AsyncDecodeSlotRing] = None
+        self.active_decode_slot_id = 0
+        self.request_rng_store = (
+            RequestRNGStore(
+                model_config.inference_sampling_seed,
+                device=torch.device("cuda", torch.cuda.current_device()),
+            )
+            if self.async_scheduling
+            else None
+        )
 
         self.cache_mla_latent = (
             isinstance(model_config, MLATransformerConfig) and model_config.cache_mla_latents
@@ -1218,6 +1242,20 @@ class DynamicInferenceContext(BaseInferenceContext):
             device=torch.cuda.current_device(),
             max_mamba_chunks=self._max_mamba_chunks,
         )
+        if self.async_scheduling:
+            child_gpu_view = ContextGPUView(
+                max_requests=self.max_requests,
+                max_tokens=self.max_tokens,
+                max_kv_blocks=self.max_kv_block_count,
+                device=torch.cuda.current_device(),
+                max_mamba_chunks=self._max_mamba_chunks,
+            )
+            self.async_decode_slot_ring = AsyncDecodeSlotRing(
+                (
+                    AsyncDecodeSlot(slot_id=0, gpu_view=self.gpu_view),
+                    AsyncDecodeSlot(slot_id=1, gpu_view=child_gpu_view),
+                )
+            )
 
         # Cache of (input_ids_view, pos_ids_view) keyed by num_tokens. Instead of slicing and
         # unsqueezing on every new inference step (constructing new TensorImpls at 30-60 us),
@@ -1393,6 +1431,233 @@ class DynamicInferenceContext(BaseInferenceContext):
     def using_cuda_graph_this_step(self) -> bool:
         """Returns True if cuda graphs are being used for this step."""
         return self._using_cuda_graph_this_step
+
+    def async_launch_eligibility(self, **kwargs):
+        """Classify whether the next decode child may be launched asynchronously."""
+        return classify_decode_child_launch(
+            self, async_enabled=self.async_scheduling, **kwargs
+        )
+
+    def bind_decode_slot(self, slot: Optional[AsyncDecodeSlot] = None) -> Optional[AsyncDecodeSlot]:
+        """Bind GPU metadata views to the selected async decode slot."""
+
+        if not self.async_scheduling:
+            return None
+        assert self.async_decode_slot_ring is not None
+        slot = slot or self.async_decode_slot_ring.current
+        changed = self.gpu_view is not slot.gpu_view
+        self.gpu_view = slot.gpu_view
+        self.active_decode_slot_id = slot.slot_id
+        if changed:
+            self.graph_attn_metadata["mha_metadata"].bind_gpu_buffers(self.gpu_view)
+            self.non_graph_attn_metadata["mha_metadata"].bind_gpu_buffers(self.gpu_view)
+            if self.is_hybrid_model and hasattr(self, "mamba_metadata"):
+                self.mamba_metadata.bind_gpu_buffers(self.gpu_view)
+        if changed and hasattr(self, "_input_position_views"):
+            self._input_position_views.clear()
+        return slot
+
+    def active_decode_slot(self) -> Optional[AsyncDecodeSlot]:
+        """Return the slot currently bound to forward metadata."""
+
+        if not self.async_scheduling or self.async_decode_slot_ring is None:
+            return None
+        for slot in self.async_decode_slot_ring.slots:
+            if slot.slot_id == self.active_decode_slot_id:
+                return slot
+        raise RuntimeError(f"active decode slot {self.active_decode_slot_id} is not in the ring")
+
+    def plain_decode_child_needs_terminal_check(
+        self, active_request_count: Optional[int] = None
+    ) -> bool:
+        """Return whether same-step finish detection could affect child adoption."""
+
+        if active_request_count is None:
+            active_request_count = self.total_request_count - self.paused_request_count
+        if active_request_count <= 0:
+            return True
+
+        termination_ids = self.active_request_metadata["termination_id"][:active_request_count]
+        if bool((termination_ids >= 0).any()):
+            return True
+
+        active_sequence_lengths = self.get_active_sequence_lengths()[:active_request_count]
+        max_sequence_lengths = self.get_max_sequence_lengths()[:active_request_count]
+        return bool(torch.ge(active_sequence_lengths + 1, max_sequence_lengths).any())
+
+    def prepare_child_from_committed_decode_state(self) -> Optional[StepTxn]:
+        """Prestage deterministic plain-decode child metadata into the free slot.
+
+        This covers ordinary non-hybrid decode, including requests that cross a
+        KV-block boundary. Boundary blocks are reserved before launch and
+        adopted during the later CPU commit by request id.
+        """
+
+        if not self.async_scheduling or self.async_decode_slot_ring is None:
+            return None
+        self.async_txn_retire_queue.drain_ready()
+
+        eligibility = self.async_launch_eligibility()
+        if not eligibility.eligible:
+            self.async_txn_diagnostics.record_barrier_skip(eligibility.reason)
+            return None
+
+        child_slot = self.async_decode_slot_ring.child
+        if not child_slot.can_reuse():
+            self.async_txn_diagnostics.record_barrier_skip(AsyncTxnSkipReason.CHILD_SLOT_BUSY)
+            return None
+
+        active_request_count = self.total_request_count - self.paused_request_count
+        if active_request_count <= 0 or self.active_token_count != active_request_count:
+            self.async_txn_diagnostics.record_barrier_skip(AsyncTxnSkipReason.NOT_DECODE_ONLY)
+            return None
+
+        request_ids = self.request_ids[
+            self.paused_request_count : self.total_request_count
+        ].tolist()
+        mamba_slot_ids = ()
+        if self.is_hybrid_model:
+            assert self.mamba_metadata is not None
+            mamba_slot_ids = tuple(
+                int(slot)
+                for slot in self.mamba_metadata.request_to_mamba_state_idx[
+                    self.paused_request_count : self.total_request_count
+                ].tolist()
+            )
+        kv_block_leases = self._reserve_async_boundary_blocks(eligibility.boundary_request_ids)
+        if kv_block_leases is None:
+            self.async_txn_diagnostics.record_barrier_skip(
+                AsyncTxnSkipReason.KV_RESERVATION_UNAVAILABLE
+            )
+            return None
+
+        child_cpu_buf = self._cpu_bookkeeping_buf.clone()
+        self._patch_plain_decode_child_bookkeeping(
+            child_cpu_buf, active_request_count, kv_block_leases=kv_block_leases
+        )
+        h2d_done_event = child_slot.copy_bookkeeping_from_cpu(child_cpu_buf, non_blocking=True)
+        self.async_txn_diagnostics.record_prepared(under_forward=True)
+        return StepTxn(
+            step_id=self.step_count + 1,
+            request_ids=request_ids,
+            slot_id=child_slot.slot_id,
+            h2d_done_event=h2d_done_event,
+            kv_block_leases=kv_block_leases,
+            mamba_slot_ids=mamba_slot_ids,
+            cuda_graph_key=child_slot.cuda_graph_key(
+                ("decode", self.padded_active_request_count, self.padded_active_token_count)
+            ),
+        )
+
+    def _reserve_async_boundary_blocks(
+        self, boundary_request_ids: Sequence[int]
+    ) -> Optional[tuple[KVBlockLease, ...]]:
+        """Reserve one next-column KV block for each boundary-crossing request."""
+
+        if not boundary_request_ids:
+            return ()
+
+        num_blocks = len(boundary_request_ids)
+        block_ids = self.kv_block_allocator.allocate_memory_blocks(num_blocks)
+        if block_ids is None or block_ids.numel() != num_blocks:
+            return None
+
+        active_slice = slice(self.paused_request_count, self.total_request_count)
+        active_request_ids = self.request_ids[active_slice].tolist()
+        request_id_to_row = {
+            int(request_id): row for row, request_id in enumerate(active_request_ids)
+        }
+        leases = []
+        for request_id, block_id in zip(boundary_request_ids, block_ids.tolist()):
+            row = request_id_to_row[int(request_id)]
+            block_column = int(
+                self.request_kv_block_counts[self.paused_request_count + row].item()
+            )
+            leases.append(
+                KVBlockLease(
+                    request_id=int(request_id),
+                    block_column=block_column,
+                    block_id=int(block_id),
+                )
+            )
+        return tuple(leases)
+
+    def _patch_plain_decode_child_bookkeeping(
+        self,
+        child_cpu_buf: Tensor,
+        active_request_count: int,
+        *,
+        kv_block_leases: Sequence[KVBlockLease] = (),
+    ) -> None:
+        """Patch a CPU bookkeeping clone from current decode to child decode."""
+
+        token_count = active_request_count
+        child_token_to_pos_ids = self._cpu_bookkeeping_clone_view(
+            self.token_to_pos_ids, child_cpu_buf
+        )
+        child_token_to_position = self._cpu_bookkeeping_clone_view(
+            self.token_to_position_in_request, child_cpu_buf
+        )
+        child_token_to_local = self._cpu_bookkeeping_clone_view(
+            self.token_to_local_position_within_kv_block, child_cpu_buf
+        )
+        child_staging_kv_offsets = self._cpu_bookkeeping_clone_view(
+            self._staging_request_kv_length_offsets, child_cpu_buf
+        )
+        child_mha_kv_lengths = self._cpu_bookkeeping_clone_view(
+            self._cpu_mha_kv_seq_lengths, child_cpu_buf
+        )
+        child_mha_cu_kv_lengths = self._cpu_bookkeeping_clone_view(
+            self._cpu_mha_cu_kv_seq_lengths, child_cpu_buf
+        )
+        child_token_to_block_idx = self._cpu_bookkeeping_clone_view(
+            self.token_to_block_idx, child_cpu_buf
+        )
+        child_mha_block_table = self._cpu_bookkeeping_clone_view(
+            self._cpu_mha_block_table, child_cpu_buf
+        )
+
+        child_token_to_pos_ids[:token_count].add_(1)
+        child_token_to_position[:token_count].add_(1)
+        child_token_to_local[:token_count].add_(1)
+        child_token_to_local[:token_count].remainder_(self.block_size_tokens)
+        child_staging_kv_offsets[:active_request_count].add_(1)
+
+        real_bs = self.batch_dimensions.req_count
+        padded_bs = self.padded_batch_dimensions.req_count
+        child_mha_kv_lengths[:real_bs].add_(1)
+        child_mha_cu_kv_lengths[0] = 0
+        if real_bs > 0:
+            child_mha_cu_kv_lengths[1 : real_bs + 1] = torch.cumsum(
+                child_mha_kv_lengths[:real_bs], dim=0
+            )
+        if real_bs < padded_bs:
+            child_mha_cu_kv_lengths[real_bs + 1 : padded_bs + 1] = child_mha_cu_kv_lengths[
+                real_bs
+            ]
+
+        if kv_block_leases:
+            active_request_ids = self.request_ids[
+                self.paused_request_count : self.total_request_count
+            ].tolist()
+            request_id_to_row = {
+                int(request_id): row for row, request_id in enumerate(active_request_ids)
+            }
+            for lease in kv_block_leases:
+                row = request_id_to_row[int(lease.request_id)]
+                child_token_to_block_idx[row] = int(lease.block_id)
+                child_mha_block_table[row, int(lease.block_column)] = int(lease.block_id)
+
+    def _cpu_bookkeeping_clone_view(self, source: Tensor, child_cpu_buf: Tensor) -> Tensor:
+        """Return the matching typed view inside a cloned CPU bookkeeping buffer."""
+
+        byte_offset = source.data_ptr() - self._cpu_bookkeeping_buf.data_ptr()
+        byte_count = source.numel() * source.element_size()
+        if byte_offset < 0 or byte_offset + byte_count > child_cpu_buf.numel():
+            raise RuntimeError("source tensor is not backed by the CPU bookkeeping buffer")
+        return child_cpu_buf[byte_offset : byte_offset + byte_count].view(source.dtype).view(
+            source.shape
+        )
 
     def has_unfinished_requests(self) -> bool:
         """Test if any requests remain."""
@@ -2059,6 +2324,7 @@ class DynamicInferenceContext(BaseInferenceContext):
         # Launch deferred Mamba GPU ops first (state zeroing/restore) so they
         # overlap with the CPU work below.  These are non-blocking GPU kernels.
         self._execute_pending_mamba_ops()
+        self.bind_decode_slot()
 
         self.is_creating_cuda_graphs = construct_graph_dimensions is not None
         assert not (
@@ -2323,7 +2589,7 @@ class DynamicInferenceContext(BaseInferenceContext):
             self.mamba_ssm_states[:, indices] = 0.0
             self._pending_mamba_zeros.clear()
 
-    def transfer_bookkeeping_to_gpu(self) -> None:
+    def transfer_bookkeeping_to_gpu(self, slot: Optional[AsyncDecodeSlot] = None) -> None:
         """Batch transfer CPU bookkeeping state to GPU staging buffers.
 
         Called after initialize_attention_state() and before the forward pass.
@@ -2336,6 +2602,7 @@ class DynamicInferenceContext(BaseInferenceContext):
         tensors immediately before the H2D (GPU reads them at `[:n_active]`
         while CPU bookkeeping keeps them at `[paused_count:total_count)`).
         """
+        slot = self.bind_decode_slot(slot)
         n_active = self.total_request_count - self.paused_request_count
         active_slice = slice(self.paused_request_count, self.total_request_count)
         padded_active = max(n_active, self.padded_active_request_count)
@@ -2372,7 +2639,10 @@ class DynamicInferenceContext(BaseInferenceContext):
         # Copying the whole (max_tokens + max_requests)-sized buffer including
         # unused slots is cheap (~71 KB total, ~3-5 us on PCIe Gen4) and saves
         # 8 redundant launch overheads vs. the prior per-field copies.
-        self.gpu_view._buf.copy_(self._cpu_bookkeeping_buf, non_blocking=True)
+        if slot is None:
+            self.gpu_view._buf.copy_(self._cpu_bookkeeping_buf, non_blocking=True)
+        else:
+            slot.copy_bookkeeping_from_cpu(self._cpu_bookkeeping_buf, non_blocking=True)
 
         # MHA metadata GPU views were already bound to state_data in
         # initialize_attention_state(); the H2D above populates the underlying
@@ -3006,7 +3276,9 @@ class DynamicInferenceContext(BaseInferenceContext):
         """Returns whether chunked prefill is enabled."""
         return self.enable_chunked_prefill
 
-    def release_memory_blocks_from_request_indexes(self, request_indexes) -> None:
+    def release_memory_blocks_from_request_indexes(
+        self, request_indexes, *, retire_event=None, defer_release: bool = False
+    ) -> None:
         """Release memory blocks used by the given request idxs.
 
         Args:
@@ -3015,7 +3287,12 @@ class DynamicInferenceContext(BaseInferenceContext):
         """
         kv_blocks_assigned = self.request_to_kv_block_ids[request_indexes]
         non_zero_values_in_kv_memory = kv_blocks_assigned[kv_blocks_assigned != -1]
-        self.kv_block_allocator.release_memory_blocks(non_zero_values_in_kv_memory)
+        self.release_kv_blocks(
+            non_zero_values_in_kv_memory,
+            retire_event=retire_event,
+            defer_release=defer_release,
+            label="finished_request_kv",
+        )
 
         # Reset the KV blocks for finished requests.
         # Note: do not use fill_() (or add_() and similar inplace ops) here.
@@ -3024,9 +3301,23 @@ class DynamicInferenceContext(BaseInferenceContext):
         # tensor.
         self.request_to_kv_block_ids[request_indexes] = -1
 
-        # Free Mamba slots.
+        # Free Mamba slots. Async-launched hybrid decode uses single-bank Mamba
+        # state, so finished slots cannot return to the free pool until the
+        # launched child forward has retired.
         if self.is_hybrid_model:
-            self.mamba_metadata.free_slots(request_indexes)
+            if defer_release:
+                mamba_slot_ids = self.mamba_metadata.request_to_mamba_state_idx[
+                    request_indexes
+                ].clone()
+                self.release_mamba_slots(
+                    mamba_slot_ids,
+                    retire_event=retire_event,
+                    defer_release=True,
+                    label="finished_request_mamba",
+                )
+                self.mamba_metadata.request_to_mamba_state_idx[request_indexes] = -1
+            else:
+                self.mamba_metadata.free_slots(request_indexes)
 
         # Clear intermediate offset entries for released requests (CPU writes).
         if self.mamba_slot_allocator is not None:
@@ -3035,6 +3326,70 @@ class DynamicInferenceContext(BaseInferenceContext):
             sa._intermediate_offsets_cpu[request_indexes] = 0
             sa._intermediate_block_ids_cpu[request_indexes] = -1
             sa._eos_cache_block_id_cpu[request_indexes] = -1
+
+    def release_kv_blocks(
+        self,
+        block_ids: Tensor,
+        *,
+        retire_event=None,
+        defer_release: bool = False,
+        label: str = "kv",
+    ) -> None:
+        """Release KV blocks now or after a transaction-owned forward event."""
+
+        if block_ids.numel() == 0:
+            return
+        block_ids = block_ids.to(device='cpu', dtype=torch.int32).clone()
+        if not defer_release:
+            self.kv_block_allocator.release_memory_blocks(block_ids)
+            return
+
+        self.async_txn_retire_queue.enqueue(
+            retire_event,
+            lambda block_ids=block_ids: self.kv_block_allocator.release_memory_blocks(block_ids),
+            label=label,
+        )
+
+    def retire_unused_async_kv_leases(self, txn: Optional[StepTxn]) -> None:
+        """Retire reserved KV blocks that were not adopted by committed survivors."""
+
+        if txn is None:
+            return
+        unused = txn.unused_kv_leases()
+        if not unused:
+            return
+        block_ids = torch.tensor([lease.block_id for lease in unused], dtype=torch.int32)
+        self.release_kv_blocks(
+            block_ids,
+            retire_event=txn.forward_done_event,
+            defer_release=txn.launched,
+            label="unused_async_kv_lease",
+        )
+
+    def release_mamba_slots(
+        self,
+        mamba_slot_ids: Tensor,
+        *,
+        retire_event=None,
+        defer_release: bool = False,
+        label: str = "mamba",
+    ) -> None:
+        """Release Mamba slots now or after a transaction-owned forward event."""
+
+        if mamba_slot_ids.numel() == 0:
+            return
+        mamba_slot_ids = mamba_slot_ids.to(device='cpu', dtype=torch.int32).clone()
+        if not defer_release:
+            self.mamba_metadata.free_slot_ids(mamba_slot_ids)
+            return
+
+        self.async_txn_retire_queue.enqueue(
+            retire_event,
+            lambda mamba_slot_ids=mamba_slot_ids: self.mamba_metadata.free_slot_ids(
+                mamba_slot_ids
+            ),
+            label=label,
+        )
 
     def resume_paused_requests(
         self, active_request_count: int, newly_paused_request_ids: torch.Tensor
@@ -3238,6 +3593,7 @@ class DynamicInferenceContext(BaseInferenceContext):
         active_requests_mask: Tensor,
         new_tokens: Tensor,
         new_speculative_tokens: Tensor = None,
+        async_txn: Optional[StepTxn] = None,
     ) -> Tensor:
         """Update context state after calling engine.step().
 
@@ -3291,6 +3647,8 @@ class DynamicInferenceContext(BaseInferenceContext):
             new_tokens = new_tokens.cpu()
         if new_speculative_tokens is not None and new_speculative_tokens.is_cuda:
             new_speculative_tokens = new_speculative_tokens.cpu()
+        defer_finished_release = async_txn is not None and async_txn.launched
+        retire_event = async_txn.forward_done_event if defer_finished_release else None
 
         self.num_prefill_requests = 0  # all turns to decode
         # All request that were in prefill become decode requests.
@@ -3329,7 +3687,11 @@ class DynamicInferenceContext(BaseInferenceContext):
                     torch.nonzero(active_requests_mask == 0, as_tuple=True)[0]
                     + self.paused_request_count
                 )
-                self.release_memory_blocks_from_request_indexes(finished_idxs)
+                self.release_memory_blocks_from_request_indexes(
+                    finished_idxs,
+                    retire_event=retire_event,
+                    defer_release=defer_finished_release,
+                )
 
             # Reset request/token counts.
             self.request_to_kv_block_ids.fill_(-1)
@@ -3359,7 +3721,11 @@ class DynamicInferenceContext(BaseInferenceContext):
                 torch.nonzero(active_requests_mask == 0, as_tuple=True)[0]
                 + self.paused_request_count
             )
-            self.release_memory_blocks_from_request_indexes(finished_idxs)
+            self.release_memory_blocks_from_request_indexes(
+                finished_idxs,
+                retire_event=retire_event,
+                defer_release=defer_finished_release,
+            )
 
             if active_request_count > 0:
                 finished_idxs_on_left = (
@@ -3398,6 +3764,22 @@ class DynamicInferenceContext(BaseInferenceContext):
             active_requests_requiring_new_block = (
                 num_tokens_in_last_block >= self.block_size_tokens - 1 - self.num_speculative_tokens
             ).byte()
+
+            if async_txn is not None and async_txn.kv_block_leases:
+                requiring_relative_idxs = torch.nonzero(
+                    active_requests_requiring_new_block, as_tuple=True
+                )[0]
+                for relative_idx in requiring_relative_idxs.tolist():
+                    row_idx = self.paused_request_count + relative_idx
+                    request_id = int(self.request_ids[row_idx].item())
+                    block_column = int(self.request_kv_block_counts[row_idx].item())
+                    block_id = async_txn.get_kv_lease(request_id, block_column)
+                    if block_id is None:
+                        continue
+                    self.request_to_kv_block_ids[row_idx, block_column] = block_id
+                    self.request_kv_block_counts[row_idx] += 1
+                    self.request_last_kv_block_id[row_idx] = block_id
+                    active_requests_requiring_new_block[relative_idx] = 0
 
             # Find the id in request_ids that is the chunked_prefill_request_id. Only one request should be chunked.
             if (
