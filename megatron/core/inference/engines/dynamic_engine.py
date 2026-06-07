@@ -30,6 +30,7 @@ from megatron.core.inference.data_parallel_inference_coordinator import (
     DataParallelInferenceCoordinator,
 )
 from megatron.core.inference.engines.abstract_engine import AbstractEngine
+from megatron.core.inference.engines.step_transaction import StepTransactionManager
 from megatron.core.inference.headers import Headers, UnknownHeaderError
 from megatron.core.inference.inference_request import (
     DynamicInferenceEvent,
@@ -246,6 +247,7 @@ class DynamicInferenceEngine(AbstractEngine):
         self.track_paused_request_events = inference_config.track_paused_request_events
         self.track_generated_token_events = inference_config.track_generated_token_events
         self.enable_chunked_prefill = inference_config.enable_chunked_prefill
+        self.enable_async_scheduling = inference_config.enable_async_scheduling
         self.metrics_writer = inference_config.metrics_writer
         self.logging_step_interval = inference_config.logging_step_interval
         self.unified_memory_level = inference_config.unified_memory_level
@@ -298,6 +300,22 @@ class DynamicInferenceEngine(AbstractEngine):
         """Reset by removing all requests and reset all state."""
 
         self.context.reset()
+
+        # Transactional async-scheduling manager (retire queue + diagnostics +
+        # per-step transaction lifecycle). Constructed only when the opt-in flag is
+        # on, so the disabled decode path carries no extra state or work.
+        self.step_txn_manager = (
+            StepTransactionManager(self.context) if self.enable_async_scheduling else None
+        )
+        self._current_txn = None
+        if getattr(self, "controller", None) is not None:
+            # Hand the controller the async-scheduling manager (None when the flag is off) so its
+            # launch-before-commit overlap can drive the InflightForward lifecycle. Also drop any
+            # forward left in flight by a prior generation: a reset rewinds the context, so a stale
+            # consume-by-request-id snapshot must not be consumed.
+            self.controller.attach_step_transaction_manager(self.step_txn_manager)
+            if self.enable_async_scheduling:
+                self.controller.async_drain_inflight_forward()
 
         # Request state.
         self.request_counter = Counter()
@@ -1768,8 +1786,40 @@ class DynamicInferenceEngine(AbstractEngine):
         if self.state in (EngineState.SUSPENDED, EngineState.SUSPENDING):
             raise EngineSuspendedError(self.context.step_count)
 
-        # schedule requests
-        self.schedule_waiting_requests()
+        # schedule requests.
+        # C7 admission deferral: when a launch-before-commit forward is in flight, defer admitting
+        # new requests. A new prefill's allocate_memory_blocks must not run while a speculative
+        # forward built on the prior layout is in flight (it would allocate from the same pool a
+        # lazily-finished slot may return to, and would force an adopt-guard barrier). The
+        # controller is told to suppress the next launch (a sync prime step) so the FOLLOWING step
+        # has no forward in flight and admits safely. The non-async / no-inflight path is unchanged.
+        inflight_pending = (
+            self.enable_async_scheduling and getattr(self.controller, "_inflight", None) is not None
+        )
+        defer_admission = inflight_pending and len(self.waiting_request_ids) > 0
+        if self.enable_async_scheduling:
+            self.controller._async_defer_launch_for_admission = defer_admission
+        if not defer_admission:
+            self.schedule_waiting_requests()
+
+        # Transactional async-scheduling (opt-in): drain the retire queue, then wrap
+        # this step as an always-adopted serial transaction. This commit keeps the
+        # step fully serial -- no speculative child launch -- so generated tokens are
+        # identical to the disabled path; the wrapper only tracks lifecycle/diagnostics.
+        if self.enable_async_scheduling:
+            self.step_txn_manager.retire(self.context.step_count)
+            # Only wrap the step as an always-adopted serial transaction when it will NOT take the
+            # launch-before-commit overlap path. The overlap path runs its own prestage/launch/
+            # adopt transaction lifecycle (InflightForward), so a serial wrap would double-count
+            # diagnostics and clobber current_txn. This is the "serial-only branch keeps
+            # begin_serial_txn" split; the check mirrors the controller's own path decision.
+            if self.controller._async_overlap_possible(self.context):
+                self._current_txn = None
+            else:
+                self._current_txn = self.step_txn_manager.begin_serial_txn(
+                    step_id=self.context.step_count,
+                    active_request_count=self.context.get_active_request_count(),
+                )
 
         # The print block (async_bookkeep) and metrics block both fire on this
         # condition after step_count is incremented. Predict it up-front so we
@@ -2080,11 +2130,31 @@ class DynamicInferenceEngine(AbstractEngine):
                     self._prefix_cache_hits,
                     self._prefix_cache_blocks_matched,
                 )
+            # C8 async-scheduling diagnostics (cumulative). launched ~= steady decode steps;
+            # adopted ~= launched; barrier_skips counts doomed-forward discards (data-dependent
+            # finish / adopt-guard); guard_failures should stay 0; retired counts fence-gated
+            # frees. retire_queue pending should return to 0 between waves (no leaks).
+            if self.enable_async_scheduling and self.step_txn_manager is not None:
+                d = self.step_txn_manager.diagnostics
+                output_str += (
+                    " ... async (cumul): launched=%d adopted=%d serial=%d sync=%d "
+                    "barrier=%d guard_fail=%d retired=%d pending=%d" % (
+                        d.launched, d.adopted, d.serial_steps, d.sync_steps,
+                        d.barrier_skips, d.guard_failures, d.retired,
+                        self.step_txn_manager.retire_queue.pending(),
+                    )
+                )
             if context_state["is_decode_only"]:
                 output_str = f"\033[94m{output_str}\033[0m"
             logging.info(output_str)
 
         nvtx_range_pop("console_logging")
+
+        # Transactional async-scheduling (opt-in): commit the wrapped serial
+        # transaction now that update_requests + bookkeeping for this step are done.
+        if self.enable_async_scheduling and self._current_txn is not None:
+            self.step_txn_manager.commit(self._current_txn)
+            self._current_txn = None
 
         return {
             "active_request_ids": active_request_ids,

@@ -5,7 +5,7 @@ import concurrent
 import copy
 import functools
 from collections import defaultdict
-from typing import Any, Dict, List, Optional, OrderedDict, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, OrderedDict, Tuple, Union
 
 import numpy as np
 import torch
@@ -60,12 +60,23 @@ except ImportError:
 
 from megatron.core.inference.batch_dimensions_utils import InferenceBatchDimensions
 from megatron.core.inference.sampling import FlashInferSampling, Sampling, TorchSampling
+from megatron.core.inference.text_generation_controllers.async_sample_ring import AsyncSampleRing
 from megatron.core.inference.text_generation_controllers.mtp_utils_pytorch import rewind_kv_cache
 from megatron.core.inference.text_generation_controllers.mtp_utils_triton import (
     mamba_state_selective_copy,
     prepare_next_forward_pass,
     verify_speculative_tokens,
 )
+
+if TYPE_CHECKING:
+    # Type-only imports. The runtime uses lazy imports inside the overlap methods because the
+    # ``engines`` package __init__ imports ``dynamic_engine`` (which imports this controller),
+    # so a module-top import of these symbols would be circular.
+    from megatron.core.inference.engines.inflight_forward import InflightForward
+    from megatron.core.inference.engines.step_transaction import (
+        PrestagedDecodePlan,
+        StepTransactionManager,
+    )
 
 
 # pylint: disable=line-too-long
@@ -186,13 +197,47 @@ class TextGenerationController:
                 enable_cuda_graph=self._enable_cuda_graph,
             )
         else:
-            self._sampling: Sampling = TorchSampling(self.sampling_rng, self.vocab_size)
+            # Per-request keyed RNG (torch backend): seeded by (inference_sampling_seed +
+            # request_id) so each request's draws are invariant to batch composition/order.
+            self._sampling: Sampling = TorchSampling(
+                self.sampling_rng,
+                self.vocab_size,
+                seed=self.model_config.inference_sampling_seed,
+            )
 
         # Cache values that are constant across inference steps.
         self._unwrapped_model = unwrap_model(self.inference_wrapped_model.model)
         self._is_last_pp_stage = is_pipeline_last_stage(self.pp_group)
         self._tp_size = get_pg_size(self.inference_wrapped_model.tp_group)
         self._sp_enabled = self.model_config.sequence_parallel and self._tp_size > 1
+
+        # Launch-before-commit overlap state (async scheduling). The single speculative forward
+        # F(K+1) launched before the current step's update_requests is held as a typed
+        # InflightForward (backed by a StepTxn): the next call adopts it (consume-by-request-id)
+        # + samples it instead of running a fresh forward. None means "no in-flight forward".
+        self._inflight: Optional["InflightForward"] = None
+        # The async-scheduling transaction manager (retire queue + diagnostics + prestage/launch/
+        # adopt lifecycle) and the async sampled-token read-back ring. Both belong to the engine's
+        # async setup: the engine attaches the manager on reset (only when the opt-in flag is on);
+        # the ring is lazily built on first overlap use. The serial path leaves both None.
+        self._step_txn_manager: Optional["StepTransactionManager"] = None
+        self._async_sample_ring: Optional["AsyncSampleRing"] = None
+        # C7 admission deferral: set by the engine when a waiting request is admittable but a
+        # forward is still in flight. While set, the prestage suppresses the launch so the NEXT
+        # step is clean (no forward in flight) and the engine can admit then -- a new prefill never
+        # allocates KV from the pool under an in-flight forward built on the prior layout.
+        self._async_defer_launch_for_admission = False
+        # Diagnostic: number of forwards launched before the prior step's update_requests.
+        self._async_launch_before_commit_count = 0
+        # Diagnostic: set True whenever update_requests runs while a speculative forward that
+        # was launched before it is in flight (the load-bearing ordering property).
+        self._async_committed_with_inflight_forward = False
+        # Diagnostic: number of steady steps whose next-forward metadata prestage + publish was
+        # issued in the current forward's GPU shadow (i.e. BEFORE that forward's logits were
+        # read to the host to sample). This is the structural proof of the continuous-loop
+        # pipelining: prestage(K+1) runs concurrently with F(K), so only the GPU token-scatter +
+        # the launch enqueue sit between sampling S(K) and F(K+1). Wall-clock-independent.
+        self._async_prestage_in_shadow_count = 0
 
         self._init_mtp_sampling_tensors()
 
@@ -609,11 +654,28 @@ class TextGenerationController:
         # If we are running a dummy forward step we want to use the token count agreed upon
         # by all EP ranks rather than the minimum number of tokens.
         if construct_graph_dimensions is not None and not is_dummy_forward:
-            return context.current_input_and_position_ids(
+            input_ids, position_ids = context.current_input_and_position_ids(
                 num_warmup_tokens=construct_graph_dimensions.token_count
             )
         else:
-            return context.current_input_and_position_ids()
+            input_ids, position_ids = context.current_input_and_position_ids()
+
+        # C4: assert the single GPU metadata buffer (and the cached input/position views
+        # the captured decode graph reads at absolute addresses) never moves across decode
+        # steps. A reallocation would make graph replay read freed/foreign memory; this
+        # turns that into a loud failure. Skipped during graph capture / dummy forwards.
+        if (
+            context.decode_metadata_buffer is not None
+            and context.is_decode_only()
+            and not context.is_creating_cuda_graphs
+            and construct_graph_dimensions is None
+            and not is_dummy_forward
+        ):
+            context.decode_metadata_buffer.assert_pointer_invariant(
+                input_ids.data_ptr(), position_ids.data_ptr()
+            )
+
+        return input_ids, position_ids
 
     def _dynamic_step_forward_logits(self, input_ids: Tensor, position_ids: Tensor):
         """Forward step the model to get logits for dynamic batching.
@@ -1600,35 +1662,101 @@ class TextGenerationController:
             sampled_mtp_tokens_cpu = None
         return sampled_tokens_cpu, sampled_mtp_tokens_cpu
 
-    def _dynamic_step_context_bookkeeping(self) -> Dict[str, Tensor]:
-        """Update the dynamic inference context after sampling.
+    def _host_maxlen_finish_mask(
+        self, active_sequence_lengths: Tensor, max_sequence_lengths: Tensor
+    ) -> Tensor:
+        """Host-deterministic max-length survival mask -- no D2H, never reads the GPU sample.
+
+        Returns a byte mask: 1 where the request's post-step sequence length is still strictly
+        below its ``max_sequence_length`` (it continues), 0 where it reaches max this step (a
+        host-known finish). ``request_output_lengths`` is fixed at ``add_request`` and KV
+        offsets advance +1 deterministically, so this term is exactly known on the host without
+        the sampled token.
+
+        Both operands are CPU tensors. This is the half C5 consults to pre-exclude host-known
+        max-length finishers from the launch snapshot (a max-length finisher is freed at its own
+        commit -- it never rides an extra forward), and it stays inline / exactly gated rather
+        than moving to the lagged RetirementLane.
+        """
+        return torch.less(active_sequence_lengths, max_sequence_lengths).byte()
+
+    def _data_dependent_finish_mask(
+        self, sampled_tokens_cpu: Tensor, active_request_ids: Tensor, active_request_count: int
+    ) -> Tensor:
+        """Data-dependent (EOS + stop-word) survival mask -- the lagged-capable half.
+
+        Returns a byte mask: 1 where the sampled token is not the request's termination id and
+        the request did not hit a stop word this step, 0 where it finished for one of those
+        data-dependent reasons. This is the only half that depends on the sampled token, so it
+        is the part the RetirementLane consumes after the launch enqueue (C6); max-length stays
+        host-inline.
+
+        Note: the stop-word callback (``_get_stop_word_finished_ids_callback``) advances the
+        two-phase stop-word state machine (it pops ids into ``stop_word_being_finished_ids``), so
+        this must be called exactly once per committed step with that step's active request ids.
+        """
+        context = self.inference_wrapped_model.inference_context
+        mask = (
+            sampled_tokens_cpu
+            != context.active_request_metadata["termination_id"][:active_request_count]
+        ).byte()
+        # Mark requests as finished if they hit stop words
+        # (detected in previous step's post_process_requests).
+        if self._get_stop_word_finished_ids_callback is not None:
+            request_ids_list = active_request_ids.tolist()
+            stop_word_finished_ids = self._get_stop_word_finished_ids_callback(request_ids_list)
+            if stop_word_finished_ids:
+                for idx, request_id in enumerate(request_ids_list):
+                    if request_id in stop_word_finished_ids:
+                        mask[idx] = 0
+        return mask
+
+    def _dynamic_step_prepare_commit(
+        self,
+        sampled_tokens_cpu: Optional[Tensor] = None,
+        sampled_mtp_tokens_cpu: Optional[Tensor] = None,
+    ) -> Dict[str, Any]:
+        """Compute the finish/survivor state for the just-sampled step (pre-update_requests).
+
+        This is the first half of ``_dynamic_step_context_bookkeeping``: the GPU->CPU sample
+        transfer, the active/finished masks (termination id + length + stop words), the finished
+        per-request RNG retirement, and the saved finished-routing block ids -- everything that
+        must be known *before* ``update_requests`` mutates the layout. Split out so the
+        launch-before-commit overlap can decide whether the next forward is launchable (it is
+        only when this step is finish-free) and launch it *before* the commit below.
 
         Args:
-            new_sample (Tensor): The newly sampled tokens.
-            request_metadata (Optional[Dict[str, Tensor]]): An override for the tensors
-                that manage request metadata, such as sampling parameters. By default, this
-                metadata is retrieved from the context.
+            sampled_tokens_cpu (Optional[Tensor]): the already-on-CPU sampled tokens. The serial
+                path leaves this ``None`` and does the legacy blocking ``.cpu()`` here. The overlap
+                path (C4) drains the sample through the :class:`AsyncSampleRing` and passes the
+                consumed (cloned) CPU tensor in, so the D2H flows through the ring + copy stream.
+            sampled_mtp_tokens_cpu (Optional[Tensor]): companion MTP samples (serial path only).
 
-        Return:
-            Dict [str, Tensor]: A dictionary containing:
-                active_request_ids (Tensor): Current active request IDs.
-                newly_paused_request_ids (Tensor): Newly paused request IDs.
-                finished_request_ids (Tensor): Finished request IDs.
+        Returns a dict carrying the prepared state for :meth:`_dynamic_step_apply_commit`.
         """
         context = self.inference_wrapped_model.inference_context
         active_request_count = context.total_request_count - context.paused_request_count
-        active_request_slice = slice(context.paused_request_count, context.total_request_count)
 
-        # Batch GPU-to-CPU transfer of all sampled tokens.
+        # C4: capture whether the step just run was decode-only BEFORE update_requests
+        # (which flips every prefill request to decode, so is_decode_only() would read
+        # True afterwards regardless). Used to gate the in-place GPU token scatter to
+        # clean steady-state decode->decode transitions only.
+        was_decode_only = context.is_decode_only()
+
+        # Batch GPU-to-CPU transfer of all sampled tokens (serial path). The overlap path
+        # supplies the CPU sample already drained through the AsyncSampleRing.
         range_push("transfer_samples_to_cpu")
-        sampled_tokens_cpu, sampled_mtp_tokens_cpu = self._transfer_samples_to_cpu(
-            active_request_count
-        )
+        if sampled_tokens_cpu is None:
+            sampled_tokens_cpu, sampled_mtp_tokens_cpu = self._transfer_samples_to_cpu(
+                active_request_count
+            )
         range_pop()
 
         range_push("active_request_mask")
         # Everything below is 100% CPU.
-        active_request_ids = context.request_ids[active_request_slice].long()
+        active_request_ids = context.request_ids[
+            slice(context.paused_request_count, context.total_request_count)
+        ].long()
         active_sequence_lengths = context.get_active_sequence_lengths()
 
         # After the forward pass and KV-cache rewind, get_active_sequence_lengths()
@@ -1638,28 +1766,42 @@ class TextGenerationController:
         active_sequence_lengths += 1
         max_sequence_lengths = context.get_max_sequence_lengths()
 
-        # Request finished if termination_id or length >= max_sequence_length.
-        # Both operands are CPU: sampled_tokens_cpu was D2H'd above, and
-        # active_request_metadata is CPU-pinned.
-        active_request_mask = (
-            sampled_tokens_cpu
-            != context.active_request_metadata["termination_id"][:active_request_count]
-        ).byte() & torch.less(active_sequence_lengths, max_sequence_lengths).byte()
+        # Request finished if termination_id, stop word, or length >= max_sequence_length.
+        # The survival mask is built from two named halves (C3) so the launch-before-commit
+        # pipeline can treat them asymmetrically: the host-deterministic max-length half stays
+        # inline (no D2H), while the data-dependent EOS/stop-word half is the part the
+        # RetirementLane lags off the launch critical path. Here both halves are AND'd back-to-
+        # back, so the combined mask is byte-identical to the original single build:
+        #   original = (eos & maxlen), then stop-worded idxs zeroed
+        #   combined = maxlen & (eos, then stop-worded idxs zeroed)
+        # which are equal because AND is commutative and zeroing one operand zeroes the product
+        # (proved bit-for-bit in test_async_sched_txn's host&eos==original case).
+        host_maxlen_mask = self._host_maxlen_finish_mask(
+            active_sequence_lengths, max_sequence_lengths
+        )
+        data_dependent_mask = self._data_dependent_finish_mask(
+            sampled_tokens_cpu, active_request_ids, active_request_count
+        )
+        active_request_mask = data_dependent_mask & host_maxlen_mask
 
-        # Mark requests as finished if they hit stop words
-        # (detected in previous step's post_process_requests)
-        if self._get_stop_word_finished_ids_callback is not None:
-            request_ids_list = active_request_ids.tolist()
-            stop_word_finished_ids = self._get_stop_word_finished_ids_callback(request_ids_list)
-            if stop_word_finished_ids:
-                for idx, request_id in enumerate(request_ids_list):
-                    if request_id in stop_word_finished_ids:
-                        active_request_mask[idx] = 0
+        # C5: the per-half finisher counts, so the launch gate can treat them asymmetrically. The
+        # host-maxlen half is host-deterministic (no D2H, knowable before the launch); the
+        # data-dependent (EOS/stop-word) half needs the sampled token. This commit gates the
+        # launch on BOTH halves being clean (== finished_count==0, token-identical to C4); C6
+        # deletes only the data-dependent requirement (the ungate) while max-length stays gated.
+        host_maxlen_finished_count = int((host_maxlen_mask == 0).sum().item())
+        data_dependent_finished_count = int((data_dependent_mask == 0).sum().item())
 
         finished_idxs = (
             torch.nonzero(active_request_mask == 0, as_tuple=True)[0] + context.paused_request_count
         )
         finished_request_ids = context.request_ids[finished_idxs]
+
+        # Retire finished requests' per-request sampling generators (memory hygiene;
+        # no-op for backends without per-request RNG state). Independent per-request
+        # streams mean this never perturbs a survivor's draws.
+        if finished_idxs.numel() > 0:
+            self._sampling.retire_requests(finished_request_ids.tolist())
 
         # Save block IDs for finished requests before update_requests releases them.
         # Needed for per-block routing reconstruction in the engine.
@@ -1677,23 +1819,542 @@ class TextGenerationController:
         new_sample_copy = sampled_tokens_cpu.clone()
         range_pop()
 
-        range_push("update_requests")
-        update_result = context.update_requests(
-            active_request_mask, new_sample_copy, sampled_mtp_tokens_cpu
-        )
-        range_pop()
-
         return {
             "active_request_ids": active_request_ids,
             "finished_request_ids": finished_request_ids,
+            "finished_routing_block_ids": finished_routing_block_ids,
+            "sampled_tokens_cpu": sampled_tokens_cpu,
+            "sampled_mtp_tokens_cpu": sampled_mtp_tokens_cpu,
+            "new_sample_copy": new_sample_copy,
+            "active_request_mask": active_request_mask,
+            "finished_count": int(finished_idxs.numel()),
+            "host_maxlen_finished_count": host_maxlen_finished_count,
+            "data_dependent_finished_count": data_dependent_finished_count,
+            "was_decode_only": was_decode_only,
+        }
+
+    def _dynamic_step_apply_commit(self, prepared: Dict[str, Any]) -> Dict[str, Tensor]:
+        """Apply ``update_requests`` for a prepared step and return the engine bookkeeping dict.
+
+        Second half of ``_dynamic_step_context_bookkeeping``: commit the sampled tokens via
+        ``update_requests`` (KV offset advance, finish/compaction, boundary-block adoption), then
+        do the C4 in-place GPU token scatter for the clean steady-state decode transition. Takes
+        the dict produced by :meth:`_dynamic_step_prepare_commit`.
+        """
+        context = self.inference_wrapped_model.inference_context
+
+        range_push("update_requests")
+        update_result = context.update_requests(
+            prepared["active_request_mask"],
+            prepared["new_sample_copy"],
+            prepared["sampled_mtp_tokens_cpu"],
+        )
+        range_pop()
+
+        # C4: in-place GPU token scatter for clean steady-state plain decode. When the
+        # step just run was decode-only and nothing reshaped the active set (no finishes,
+        # no paused requests, plain decode), the next step's input ids are exactly this
+        # step's sampled tokens in identity order -- the same values update_requests just
+        # wrote into the CPU token_to_input_ids[:active_token_count]. Scatter them onto the
+        # single GPU buffer directly (no extra D2H) and mark the region GPU-authoritative
+        # so the next coalesced H2D excludes it. Any other transition (prefill, finish,
+        # pause, MTP) leaves the flag False and uses the legacy CPU write + full H2D path,
+        # so async stays byte-identical to serial. Off entirely when async is disabled.
+        scattered = False
+        if (
+            context.decode_metadata_buffer is not None
+            and context.num_speculative_tokens == 0
+            and prepared["was_decode_only"]
+            and context.paused_request_count == 0
+            and prepared["finished_count"] == 0
+            and context.active_token_count > 0
+        ):
+            context.scatter_decode_tokens_to_gpu(self._sampled_tokens_cuda)
+            scattered = True
+        if context.enable_async_scheduling:
+            context._decode_token_ids_live_on_gpu = scattered
+
+        return {
+            "active_request_ids": prepared["active_request_ids"],
+            "finished_request_ids": prepared["finished_request_ids"],
             # Already a CPU tensor (independent of _sampled_tokens_cuda via the
             # .cpu() in _transfer_samples_to_cpu; update_requests only mutates
             # the separate new_sample_copy). Returning the CPU copy avoids a
             # D2H sync when the engine later calls sample.tolist().
-            "sample": sampled_tokens_cpu,
-            "finished_routing_block_ids": finished_routing_block_ids,
+            "sample": prepared["sampled_tokens_cpu"],
+            "finished_routing_block_ids": prepared["finished_routing_block_ids"],
             **(update_result or {}),
         }
+
+    def _dynamic_step_context_bookkeeping(self) -> Dict[str, Tensor]:
+        """Update the dynamic inference context after sampling.
+
+        Return:
+            Dict [str, Tensor]: A dictionary containing:
+                active_request_ids (Tensor): Current active request IDs.
+                newly_paused_request_ids (Tensor): Newly paused request IDs.
+                finished_request_ids (Tensor): Finished request IDs.
+
+        This is the serial path: prepare (finish detection) and apply (update_requests) run
+        back-to-back, byte-identical to the original single method. The launch-before-commit
+        overlap calls the two halves separately so it can launch the next forward in between.
+        """
+        return self._dynamic_step_apply_commit(self._dynamic_step_prepare_commit())
+
+    def _async_overlap_scope_ok(self, context) -> bool:
+        """The STATIC scope gate for the launch-before-commit overlap (C8).
+
+        These conditions never change within a generation, so they are the hard scope boundary:
+        async scheduling on + a decode metadata buffer + NOT speculative (MTP) + NOT hybrid (mamba
+        single-bank) + EP == 1. The C6 ungate (launch before commit, lazy EOS finish-detect) is
+        sound ONLY for plain attention-only GPT decode at EP=1:
+
+        * MTP / spec decode: the post-verify rewind makes every step a data-dependent reshape
+          (unpredictable at launch); overlap would require the row-remap this design deletes.
+        * hybrid / mamba: SSM state advances in place and is not rewindable; a speculative forward
+          over a single bank would bake a post-finish advance into live state with no rollback.
+        * EP > 1: the step-begin decision (issue a real forward vs a dummy_forward on idle ranks)
+          is NOT rank-local, so a primed rank and an idle rank would enqueue a different number of
+          NCCL all-to-all collectives in the same wall-clock step and deadlock / mispair the MoE
+          all-to-all. EP needs an all-reduce-max step-begin consensus (a future commit).
+
+        The matching crash-loud assert lives at the launch site so a future widening cannot
+        silently launch a speculative forward outside this scope.
+        """
+        if not context.enable_async_scheduling:
+            return False
+        if context.decode_metadata_buffer is None:
+            return False
+        if self.num_speculative_tokens > 0 or context.is_hybrid_model:
+            return False
+        ep_group = getattr(context, "expert_model_parallel_group", None)
+        if ep_group is not None and get_pg_size(ep_group) > 1:
+            return False
+        return True
+
+    def _active_requests_need_logprobs(self, context) -> bool:
+        """Whether any active request asks for log probs / top-n (host-only check, no D2H).
+
+        The overlap path is gated OFF the moment any active request needs logprobs: under the CUDA
+        graph the overlap requires, ``_all_logits_cuda`` is a fixed buffer the launched forward
+        overwrites in place, so a logprob computed against it after the launch would read the wrong
+        forward's logits. ``active_request_metadata`` is CPU-pinned, so ``.any()`` is a cheap host
+        read (no device sync). Such requests fall to the serial path, where logprobs are exact.
+        """
+        n = context.total_request_count - context.paused_request_count
+        if n <= 0:
+            return False
+        md = context.active_request_metadata
+        return bool(
+            md["return_log_probs"][:n].any() or (md["top_n_logprobs"][:n] > 0).any()
+        )
+
+    def _async_overlap_possible(self, context) -> bool:
+        """Whether the launch-before-commit overlap path should handle this step.
+
+        The overlap is scoped (C8) to plain (non-speculative, non-hybrid) GPT decode under a CUDA
+        graph, EP=1, with no logprob/top-n request active. It engages when either a speculative
+        forward is already in flight (must be consumed) or this step is a graph-backed decode step
+        with no logprobs that could prime the pipeline. Every other case (eager, prefill/mixed,
+        hybrid, MTP, EP>1, logprobs) takes the unchanged serial path, so ``async == serial`` holds
+        trivially there and ``async-off == main`` always.
+        """
+        if not self._async_overlap_scope_ok(context):
+            return False
+        # A forward already in flight must be consumed regardless of the per-step gates below
+        # (it ran under the prior, in-scope step). The launch site never fires under logprobs, and
+        # admission is deferred, so a logprob-bearing request never becomes active while a forward
+        # is in flight; this consume self-heals to the serial path on the next step.
+        if self._inflight is not None:
+            return True
+        if self._active_requests_need_logprobs(context):
+            return False
+        return context.is_decode_only() and context.using_cuda_graph_this_step()
+
+    def _async_prestage_next_decode_forward(self) -> Optional["PrestagedDecodePlan"]:
+        """Build + publish the next decode forward's metadata in the current forward's GPU shadow.
+
+        This is the *shadow* phase of the launch-before-commit overlap (design 1.1 / the
+        continuous-loop pipelining): it runs BEFORE the current forward F(K)'s logits are read to
+        the host. Everything here is derived purely from the *committed* layout (post the previous
+        step's commit) -- never from F(K)'s output -- so it overlaps F(K) on the GPU:
+
+        * build the speculative plan for the forward that runs against the layout the pending
+          commit will produce (``speculate_pending_decode_commit=True``); boundary-window gated, so
+          an ineligible plan returns None and the engine falls back to a synchronous step;
+        * advance the per-token input bookkeeping by one unit query (the pending commit's append).
+          update_requests rewrites these to identical values on a finish-free commit; on a finish
+          the launch is suppressed and update_requests rebuilds the compacted layout, so the
+          speculative advance is always overwritten before it is read;
+        * publish the predicted metadata with one token-excluded H2D. The H2D is enqueued in F(K)'s
+          shadow but stream-ordered AFTER the sample kernel, so it overwrites the single GPU
+          metadata buffer only once F(K) (and the sample kernel reading its live params) is done.
+
+        All of the above is pure CPU work on pinned tensors plus one async H2D -- no host<->device
+        sync -- so it does not drain F(K). Returns the eligible plan to hand to
+        :meth:`_async_commit_launch_next_decode_forward`, or None when this step is not launch-
+        eligible from committed state.
+        """
+        context = self.inference_wrapped_model.inference_context
+        if not context.using_cuda_graph_this_step():
+            return None
+
+        # C7: admission deferral. A waiting request is admittable but a forward is still in flight,
+        # so suppress this launch -- the next step then has no forward in flight and the engine
+        # admits there (the new prefill never allocates KV under an in-flight forward built on the
+        # prior layout). A sync prime step this step keeps async == serial.
+        if self._async_defer_launch_for_admission:
+            return None
+
+        # C5: pre-exclude host-known max-length finishers from the launch snapshot. Predict which
+        # active requests reach max_sequence_length at the pending commit using the C3 host-maxlen
+        # survival mask -- exactly prepare_commit's max-length term for this step (no D2H, no GPU
+        # sample): get_active_sequence_lengths() reads request_kv_length_offsets+query_lengths,
+        # which the (not-yet-run) commit will read identically, and +1 is the new sampled token.
+        # A predicted max-length finisher is dropped from the snapshot so it never rides the
+        # speculative forward (it is freed at its own commit).
+        host_maxlen_survival = self._host_maxlen_finish_mask(
+            context.get_active_sequence_lengths() + 1, context.get_max_sequence_lengths()
+        )
+
+        # C6: max-length stays EXACTLY gated -- host-deterministic, so the gate moves ahead of the
+        # (now-ungated) launch with zero D2H. If any active request reaches max_sequence_length at
+        # the pending commit, suppress the launch (return None => the engine takes a synchronous
+        # prime step), so a max-length finisher never rides an extra forward and never runs one
+        # token past its block table. Only the data-dependent EOS/stop-word half is ungated (it is
+        # detected after the launch and handled by discarding the doomed forward).
+        if not bool(host_maxlen_survival.all()):
+            return None
+
+        # Speculative plan for the forward that runs against the layout the pending commit will
+        # produce (design 1.1 step 2). Boundary-window gated inside; ineligible => sync step.
+        plan = context.prestage_next_decode_step_into_cpu_staging(
+            speculate_pending_decode_commit=True,
+            snapshot_survival_mask=host_maxlen_survival,
+        )
+        if not plan.eligible:
+            return None
+
+        n = context.active_token_count
+        if n <= 0:
+            return None
+
+        # Advance the per-token input bookkeeping by one unit query (the pending commit's append),
+        # predicting the next forward's positions. update_requests rewrites these to the identical
+        # values when it commits, so this early CPU advance is safe (boundary-gated: no block-id
+        # change and no local-position wrap). token_to_input_ids is supplied by the GPU scatter;
+        # token_to_request_idx / token_to_block_idx are invariant for finish-free decode.
+        context.token_to_pos_ids[:n] += 1
+        context.token_to_position_in_request[:n] += 1
+        context.token_to_local_position_within_kv_block[:n] += 1
+
+        # Publish the predicted metadata into the live buffer with one token-excluded H2D (carries
+        # the advanced per-token fields + the speculative MHA region to the single GPU buffer).
+        context.publish_prepared_decode_plan(plan)
+
+        self._async_prestage_in_shadow_count += 1
+        return plan
+
+    def _async_commit_launch_next_decode_forward(
+        self,
+        plan: Optional["PrestagedDecodePlan"],
+        *,
+        sample_ticket: Any = None,
+    ) -> Optional["InflightForward"]:
+        """Fire the speculative launch from HOST-KNOWN state, BEFORE the sample D2H (C6 ungate).
+
+        This is the single load-bearing relaxation. The launch now runs *before* the sampled
+        tokens of the current forward are read to the host, so the blocking D2H + finish-check no
+        longer gate it (that ordering defect was the ~360us inter-forward bubble). The decision is
+        therefore HOST-KNOWN only:
+
+        * the eligible shadow prestage (``plan``) -- itself boundary-window gated AND max-length
+          gated (it returns None if any active request reaches max_sequence_length at the pending
+          commit, so a max-length finisher forces a sync prime step and never rides a forward); and
+        * the static decode-only / no-paused / under-a-graph checks.
+
+        The data-dependent EOS/stop-word finish is NOT consulted here (it needs the sample). It is
+        detected after this launch enqueue (off the inter-forward path), and if the step turns out
+        to finish for an EOS/stop-word reason the launched forward is doomed: the caller drains +
+        discards it and the next step re-primes synchronously (token-identical -- the finishing
+        step is simply re-run, like the gated path's finish step, never consumed).
+
+        The fired GPU forward is wrapped in a typed :class:`InflightForward` (manager-backed
+        ``StepTxn``): ``InflightForward.launch`` records the consume-by-request-id snapshot, the
+        graph bucket, and the two CUDA fences (the ``forward_done_event`` is the drain fence used
+        on discard so a still-in-flight forward never has its KV pulled out from under it). Returns
+        the handle to stash, or ``None`` when this step is not launchable.
+        """
+        from megatron.core.inference.engines.inflight_forward import InflightForward
+
+        context = self.inference_wrapped_model.inference_context
+        # No eligible shadow prestage (boundary window / max-length gated) => nothing to launch.
+        if plan is None:
+            return None
+
+        # C8 crash-loud scope asserts: a speculative forward must NEVER be launched outside the
+        # supported scope (the lazy-EOS-retire / launch-before-commit relaxation is unsound
+        # elsewhere). These mirror _async_overlap_scope_ok + the logprob gate exactly, so a future
+        # change that widens the overlap path trips here loudly instead of silently corrupting.
+        ep_group = getattr(context, "expert_model_parallel_group", None)
+        assert self.num_speculative_tokens == 0, "overlap launch forbidden for MTP/spec decode"
+        assert not context.is_hybrid_model, "overlap launch forbidden for hybrid (mamba single-bank)"
+        assert not (
+            ep_group is not None and get_pg_size(ep_group) > 1
+        ), "overlap launch forbidden for expert-parallel size > 1 (needs EP step-begin consensus)"
+        assert (
+            not self._active_requests_need_logprobs(context)
+        ), "overlap launch forbidden while a logprob/top-n request is active (single-buffered logits)"
+        assert context.is_decode_only(), "overlap launch forbidden on a non-decode (prefill/mixed) step"
+        assert (
+            context.using_cuda_graph_this_step()
+        ), "overlap launch forbidden on a non-graph step"
+
+        # Static host-known gates (no D2H, no GPU sample): no paused requests.
+        if context.paused_request_count != 0:
+            return None
+
+        # Scatter this step's sampled ids as the next forward's input ids (GPU, no D2H), then mark
+        # the token-id region GPU-authoritative so the next H2D keeps excluding it.
+        context.scatter_decode_tokens_to_gpu(self._sampled_tokens_cuda)
+        context._decode_token_ids_live_on_gpu = True
+
+        # Launch (replay) the next forward against the published metadata + scattered input ids.
+        cuda_graph_request_count = (
+            context.padded_active_request_count if context.using_cuda_graph_this_step() else None
+        )
+        input_ids, position_ids = context.current_input_and_position_ids()
+        range_push("forward_pass(launch-before-commit)")
+        self._dynamic_step_forward_logits(input_ids, position_ids)
+        context.kv_block_allocator.store_routing_per_block(self._router_record_bookkeeping())
+        # Record the forward-completion fence: the drain fence on discard, so the doomed forward's
+        # KV reads complete before its finisher rows' blocks are freed. The H2D fence was recorded
+        # by the publish's token-excluded transfer.
+        forward_done_event = torch.cuda.Event()
+        forward_done_event.record()
+        h2d_done_event = (
+            context.decode_metadata_buffer.h2d_done_event
+            if context.decode_metadata_buffer is not None
+            else None
+        )
+        range_pop()
+
+        self._async_launch_before_commit_count += 1
+        return InflightForward.launch(
+            self._step_txn_manager,
+            plan,
+            bucket=cuda_graph_request_count,
+            forward_done_event=forward_done_event,
+            h2d_done_event=h2d_done_event,
+            sample_ticket=sample_ticket,
+        )
+
+    def _async_discard_inflight_forward(self, inflight: "InflightForward", *, reason: str) -> None:
+        """Drain + drop a launched forward whose outputs will NOT be consumed (C6 barrier/doomed).
+
+        Used when (a) the just-launched forward is doomed -- the step it predicted finish-free for
+        actually had a data-dependent (EOS/stop-word) finish, so its layout will reshape -- or
+        (b) the in-flight forward fails the consume-by-request-id adopt guard (a layout change
+        slipped in). In both cases the recovery is to consume-not-corrupt: drain the forward's
+        completion fence (so its KV reads finish before any finisher's blocks are freed at the
+        eager commit), drop the manager's child transaction (its leases are read-only -- the
+        prestage allocates nothing), and reset the GPU-authoritative token flag so the next PRIME's
+        H2D rebuilds the token region from scratch. The next step then re-primes synchronously and
+        is token-identical to serial. Diagnostics record the reason."""
+        context = self.inference_wrapped_model.inference_context
+        # Drain so the doomed forward's KV/metadata reads complete before the eager commit frees
+        # any finisher's blocks back to the allocator pool (no use-after-free under the forward).
+        if inflight.forward_done_event is not None:
+            inflight.forward_done_event.synchronize()
+        if self._step_txn_manager is not None:
+            if self._step_txn_manager.child_txn is inflight.txn:
+                self._step_txn_manager.child_txn = None
+            self._step_txn_manager.barrier(reason)
+        # The doomed forward scattered tokens + published next-step metadata; the next PRIME must
+        # rebuild from scratch with a full (token-inclusive) H2D.
+        context._decode_token_ids_live_on_gpu = False
+
+    async def _async_overlap_step(self) -> Optional[Dict]:
+        """Run one decode step on the launch-before-commit overlap path.
+
+        Two modes:
+        * PRIMED (a speculative forward is in flight from the previous call): skip the forward --
+          its logits are already in ``_all_logits_cuda`` -- and sample it.
+        * PRIME (no in-flight forward): run a normal forward for the current committed state (this
+          matches the serial head for plain GPT decode under a graph).
+
+        Then enqueue the sample kernel, prestage + publish the NEXT forward's metadata in F(K)'s
+        shadow (design 1.1: this needs only committed state, so it runs concurrently with F(K)
+        BEFORE its logits are read to the host), read the logits + run finish detection, fire the
+        speculative launch when finish-free, and finally commit this step (update_requests +
+        scatter) -- which overlaps the launched forward on the GPU. So the post-sample inter-
+        forward critical path is just the GPU token-scatter + the launch enqueue; the metadata
+        prestage and the previous step's commit run in F(K)'s shadow. The returned bookkeeping is
+        for the step just committed, so engine accounting (step_count, post_process) is unchanged.
+        """
+        context = self.inference_wrapped_model.inference_context
+        inflight = self._inflight
+
+        with torch.inference_mode():
+            if inflight is not None:
+                # PRIMED: the in-flight forward already ran; adopt it (consume-by-request-id) and
+                # consume its logits. We keep an in-flight forward only on a finish-free step (a
+                # data-dependent finish drains+discards it below), so the committed survivor set
+                # equals the snapshot and the SUBSET adopt guard holds exactly. If a layout change
+                # nonetheless slipped in (e.g. admission/eviction), resolve returns False and we
+                # barrier: drain+discard and re-prime synchronously (consume-not-corrupt).
+                committed_survivor_ids = context.request_ids[
+                    context.paused_request_count : context.total_request_count
+                ]
+                if inflight.resolve(committed_survivor_ids):
+                    current_cuda_graph_request_count = inflight.cuda_graph_request_count
+                    self._inflight = None
+                else:
+                    self._async_discard_inflight_forward(inflight, reason="adopt_guard_failure")
+                    self._inflight = None
+                    inflight = None
+
+            if inflight is None:
+                # PRIME: forward for the current committed state (serial head, plain GPT decode).
+                input_ids, position_ids = self._dynamic_step_context_init()
+                current_cuda_graph_request_count = (
+                    context.padded_active_request_count
+                    if context.using_cuda_graph_this_step()
+                    else None
+                )
+                config = self.inference_wrapped_model.model.config
+                if config.moe_enable_routing_replay:
+                    RouterReplay.set_global_router_replay_action(RouterReplayAction.RECORD)
+                range_push("forward_pass")
+                self._dynamic_step_forward_logits(input_ids, position_ids)
+                context.kv_block_allocator.store_routing_per_block(
+                    self._router_record_bookkeeping()
+                )
+                range_pop()
+
+        await asyncio.sleep(0)
+
+        with torch.inference_mode():
+            range_push("sampling")
+            return_log_probs, return_top_n_logprobs = self._dynamic_step_log_probs_bookkeeping()
+            self._dynamic_step_sample_logits()
+
+            log_probs = None
+            top_n_logprobs = None
+            if return_log_probs or return_top_n_logprobs:
+                log_probs, log_probs_tensor = self._dynamic_step_calculate_log_probs()
+                if return_top_n_logprobs:
+                    top_n_logprobs = self._dynamic_step_calculate_top_n_logprobs(log_probs_tensor)
+            range_pop()
+
+            # SHADOW: build + publish the next forward's metadata while F(K) is still in flight,
+            # BEFORE reading F(K)'s logits to the host. Derived purely from committed state, so it
+            # overlaps F(K) on the GPU (and the publish H2D is stream-ordered after the sample
+            # kernel enqueued just above). Returns None (=> no launch, sync prime) on a host-known
+            # max-length finish (max-length stays exactly gated) or an ineligible boundary step.
+            range_push("prestage(shadow)")
+            prestaged_plan = self._async_prestage_next_decode_forward()
+            range_pop()
+
+            # Enqueue F(K)'s sampled tokens to the host on the ring's copy stream WITHOUT syncing,
+            # so the D2H overlaps the launch enqueue below (the gap-closer). The consume (sync on
+            # copy_done) happens AFTER the launch, off the inter-forward critical path.
+            range_push("enqueue_readback")
+            active_request_count = context.total_request_count - context.paused_request_count
+            ring = self._ensure_async_sample_ring()
+            ticket = ring.enqueue_readback(
+                self._sampled_tokens_cuda,
+                n=active_request_count,
+                snapshot_request_ids=context.request_ids[
+                    context.paused_request_count : context.total_request_count
+                ],
+            )
+            range_pop()
+
+            # C6 UNGATE (the single load-bearing relaxation): fire the launch of the next forward
+            # from HOST-KNOWN state, BEFORE the sample D2H is read. The post-sample inter-forward
+            # critical path is now just the GPU token-scatter + the graph-replay enqueue -- no
+            # blocking .cpu()/.synchronize()/.item(). The blocking D2H + EOS finish-check that used
+            # to gate this launch (the ~360us bubble) move below, off the critical path.
+            self._inflight = self._async_commit_launch_next_decode_forward(
+                prestaged_plan, sample_ticket=ticket
+            )
+
+            # Consume F(K)'s sample AFTER the launch enqueue (its D2H overlapped the launch). Clone
+            # so the returned "sample" is independent of the reused pinned slot.
+            range_push("consume_readback")
+            sampled_tokens_cpu = ring.consume(ticket).clone()
+            range_pop()
+
+            # Finish-detect step K from the already-on-CPU sample (lagged off the launch path).
+            prepared = self._dynamic_step_prepare_commit(sampled_tokens_cpu=sampled_tokens_cpu)
+
+            # The launch was fired on HOST-KNOWN state only (max-length gated, EOS ungated). If the
+            # step actually had a data-dependent (EOS/stop-word) finish, the launched forward
+            # predicted it away and is doomed: drain + discard it, and the next step re-primes
+            # synchronously. The commit below then frees the finisher's KV eagerly -- safe, because
+            # the discard drained the forward that read it. Token-identical: the finishing step is
+            # simply re-run, exactly as the gated path handled a finish (never consumed corrupt).
+            if self._inflight is not None and prepared["data_dependent_finished_count"] != 0:
+                self._async_discard_inflight_forward(self._inflight, reason="data_dependent_finish")
+                self._inflight = None
+            if self._inflight is not None:
+                self._async_committed_with_inflight_forward = True
+
+            # Commit this step. On a finish-free step this overlaps the launched forward on the GPU.
+            request_bookkeeping = self._dynamic_step_apply_commit(prepared)
+
+            ret = {
+                "accepted_tokens": None,
+                "log_probs": log_probs,
+                "top_n_logprobs": top_n_logprobs,
+                "cuda_graph_request_count": current_cuda_graph_request_count,
+            }
+            ret.update(request_bookkeeping)
+            return ret
+
+    def attach_step_transaction_manager(self, manager: Optional["StepTransactionManager"]) -> None:
+        """Attach the engine's async-scheduling transaction manager (or ``None`` to detach).
+
+        Called by the engine on reset. The manager backs the :class:`InflightForward`
+        launch/adopt/retire lifecycle on the overlap path; the async sampled-token ring is rebuilt
+        lazily on first use. The serial path never carries a manager, so it never builds a ring.
+        """
+        self._step_txn_manager = manager
+        self._async_defer_launch_for_admission = False
+        # A reset rewinds the context; drop any pending read-back so a stale source ref / event is
+        # not later consumed. The ring is rebuilt lazily (it sizes to the context's max_requests).
+        if self._async_sample_ring is not None:
+            self._async_sample_ring.reset()
+
+    def _ensure_async_sample_ring(self) -> "AsyncSampleRing":
+        """Lazily construct the depth-2 async sampled-token read-back ring (overlap path only)."""
+        if self._async_sample_ring is None:
+            context = self.inference_wrapped_model.inference_context
+            self._async_sample_ring = AsyncSampleRing(
+                max_requests=context.max_requests, device=torch.cuda.current_device()
+            )
+        return self._async_sample_ring
+
+    def async_drain_inflight_forward(self) -> None:
+        """Drop a stale in-flight speculative forward (suspend / reset / shutdown).
+
+        The pipeline normally consumes its in-flight forward on the next step; this clears the
+        record when the engine tears down or rewinds, so no stale snapshot is consumed later. The
+        forward's transaction leases are read-only (the prestage allocates nothing), so the
+        in-flight handle and the manager's child transaction are simply dropped. C7: the in-flight
+        forward's completion fence is drained first, so a still-running forward's KV/metadata reads
+        finish before a teardown frees the buffers it reads; the async read-back ring is then
+        drained so no pending D2H references a soon-to-be-freed tensor.
+        """
+        if self._inflight is not None and self._inflight.forward_done_event is not None:
+            self._inflight.forward_done_event.synchronize()
+        self._inflight = None
+        self._async_defer_launch_for_admission = False
+        if self._step_txn_manager is not None:
+            self._step_txn_manager.child_txn = None
+        if self._async_sample_ring is not None:
+            self._async_sample_ring.drain()
 
     async def async_generate_output_tokens_dynamic_batch(
         self, skip_bookkeeping: Optional[bool] = False
@@ -1717,7 +2378,15 @@ class TextGenerationController:
 
         # No tokens and no active requests?
         if context.active_token_count == 0 and active_request_count == 0:
+            # Any in-flight speculative forward is moot with nothing active; drop it (and drain
+            # the read-back ring). C7 hardens this empty-batch boundary for the C6 lazy-retire
+            # pipeline (consume the pending ticket + commit_lagged before returning None).
+            self.async_drain_inflight_forward()
             return None
+
+        # Launch-before-commit overlap (async scheduling, plain GPT decode under a graph).
+        if not skip_bookkeeping and self._async_overlap_possible(context):
+            return await self._async_overlap_step()
 
         with torch.inference_mode():
             input_ids, position_ids = self._dynamic_step_context_init()
@@ -1825,6 +2494,10 @@ class TextGenerationController:
                 request_bookkeeping = {
                     "sample": self._sampled_tokens_cuda[:active_request_count].cpu()
                 }
+                # No update_requests / token scatter ran this step; the next H2D must
+                # include the token-id region again (C4).
+                if context.enable_async_scheduling:
+                    context._decode_token_ids_live_on_gpu = False
             else:
                 # request_bookkeeping supplies "sample" as the already-CPU
                 # tensor produced by _transfer_samples_to_cpu.

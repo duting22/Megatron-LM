@@ -5,7 +5,7 @@ import math
 import operator
 import warnings
 from contextlib import nullcontext
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch  # type: ignore
 import torch.nn.functional as F  # type: ignore
@@ -49,6 +49,7 @@ from .base_context import BaseInferenceContext
 from .gpu_view import ContextGPUView
 from .kv_block_allocator import KVBlockAllocator
 from .mamba_slot_allocator import MambaSlotAllocator
+from .metadata_slot import DecodeMetadataBuffer, DepthTwoRing
 from .routing_metadata import RoutingMetadata
 
 try:
@@ -258,6 +259,18 @@ class DynamicInferenceContext(BaseInferenceContext):
     )
     def __init__(self, model_config: TransformerConfig, inference_config: InferenceConfig):
         super().__init__(inference_config=inference_config)
+
+        # Transactional async scheduling (launch-before-commit) opt-in. When False,
+        # the decode step is byte-for-byte identical to the legacy serial path.
+        self.enable_async_scheduling = inference_config.enable_async_scheduling
+
+        # C4: whether the authoritative next-step decode input ids currently live on
+        # the single GPU metadata buffer (placed there by an in-place GPU token scatter
+        # rather than a CPU write + H2D). When True, the upcoming coalesced H2D excludes
+        # the leading token_to_input_ids region so it does not clobber the scattered ids.
+        # Only ever set on the async path for clean steady-state decode transitions;
+        # always False (so the H2D is full, exactly as on main) when async is disabled.
+        self._decode_token_ids_live_on_gpu = False
 
         # Prefix caching configuration
         self.enable_prefix_caching = inference_config.enable_prefix_caching
@@ -1218,6 +1231,82 @@ class DynamicInferenceContext(BaseInferenceContext):
             device=torch.cuda.current_device(),
             max_mamba_chunks=self._max_mamba_chunks,
         )
+
+        # Async scheduling (launch-before-commit). The metadata GPU buffer is SINGLE and
+        # fixed-address: a captured decode graph reads it by absolute address, so it is
+        # never reallocated or swapped -- there is no second GPU buffer / no
+        # replay-against-child. `decode_metadata_buffer` wraps the live `gpu_view` above
+        # (carrying the two CUDA fences + the data_ptr()-invariance guard).
+        #
+        # The genuine double-buffer is CPU-side: the next step's bookkeeping is prestaged
+        # into a pinned CPU *staging* buffer (identical layout to `_cpu_bookkeeping_buf`)
+        # while the current forward's already-issued H2D still reads the live buffer, then
+        # the staging buffer is swapped in and one coalesced H2D copies it into the single
+        # GPU buffer. `cpu_staging_ring` is the depth-2 live<->staging ring. Built only
+        # when the opt-in flag is on; the serial path uses the single live gpu_view and
+        # `_cpu_bookkeeping_buf` directly and is unchanged. The prestage that writes the
+        # staging buffer and the graph replay that consumes the GPU buffer land in later
+        # commits.
+        self.decode_metadata_buffer: Optional[DecodeMetadataBuffer] = None
+        self.cpu_staging_ring: Optional[DepthTwoRing] = None
+        # Byte span of the leading token_to_input_ids field (offset 0, int64 x max_tokens)
+        # within the coalesced buffer. The token-excluded H2D (C4) copies _buf[this:]
+        # only, leaving the GPU-scattered token ids intact.
+        self._token_ids_byte_count = self.max_tokens * 8
+        if self.enable_async_scheduling:
+            self.decode_metadata_buffer = DecodeMetadataBuffer(gpu_view=self.gpu_view)
+            # Pinned mirror (matches `_cpu_bookkeeping_buf`) so the staging->GPU H2D is a
+            # single cudaMemcpyAsync, exactly like the live buffer's transfer.
+            self._cpu_staging_buf = torch.empty_like(
+                self._cpu_bookkeeping_buf, pin_memory=True
+            )
+            self.cpu_staging_ring = DepthTwoRing.of(
+                self._cpu_bookkeeping_buf, self._cpu_staging_buf
+            )
+            # Reusable CUDA event recorded after each coalesced H2D into the single GPU
+            # buffer (the buffer's h2d_done_event). Allocated lazily on first transfer.
+            self._h2d_done_event: Optional[Any] = None
+
+            # Staging-side MHA-metadata views (C5). The launch-before-commit prestage builds
+            # the *next* step's MHA metadata into these views -- slices of the CPU staging
+            # mirror at the SAME byte offsets as the live `_cpu_mha_*` views above -- while the
+            # current forward's already-issued H2D still reads the live buffer. publish then
+            # copies the staging MHA byte-region back into the live buffer and issues one
+            # coalesced token-excluded H2D. Offsets are recomputed from the stored max_* sizes
+            # to exactly mirror the live layout (see the coalesced-buffer offset walk above).
+            _tok_i64 = self.max_tokens * 8
+            _tok_i32 = self.max_tokens * 4
+            _req_4 = self.max_requests * 4
+            _mha_start = 3 * _tok_i64 + 3 * _tok_i32 + 7 * _req_4
+            _mha_ql = self.max_requests * 4
+            _mha_cuql = (self.max_requests + 1) * 4
+            _mha_kv = self.max_requests * 4
+            _mha_cukv = (self.max_requests + 1) * 4
+            _mha_bt = self.max_requests * self.max_kv_block_count * 4
+            self._mha_region_byte_start = _mha_start
+            self._mha_region_byte_end = _mha_start + _mha_ql + _mha_cuql + _mha_kv + _mha_cukv + _mha_bt
+            _o = _mha_start
+            self._staging_mha_query_lengths = self._cpu_staging_buf[_o : _o + _mha_ql].view(
+                torch.int32
+            )
+            _o += _mha_ql
+            self._staging_mha_cu_query_seq_lengths = self._cpu_staging_buf[_o : _o + _mha_cuql].view(
+                torch.int32
+            )
+            _o += _mha_cuql
+            self._staging_mha_kv_seq_lengths = self._cpu_staging_buf[_o : _o + _mha_kv].view(
+                torch.int32
+            )
+            _o += _mha_kv
+            self._staging_mha_cu_kv_seq_lengths = self._cpu_staging_buf[_o : _o + _mha_cukv].view(
+                torch.int32
+            )
+            _o += _mha_cukv
+            self._staging_mha_block_table = (
+                self._cpu_staging_buf[_o : _o + _mha_bt]
+                .view(torch.int32)
+                .view(self.max_requests, self.max_kv_block_count)
+            )
 
         # Cache of (input_ids_view, pos_ids_view) keyed by num_tokens. Instead of slicing and
         # unsqueezing on every new inference step (constructing new TensorImpls at 30-60 us),
@@ -2323,7 +2412,7 @@ class DynamicInferenceContext(BaseInferenceContext):
             self.mamba_ssm_states[:, indices] = 0.0
             self._pending_mamba_zeros.clear()
 
-    def transfer_bookkeeping_to_gpu(self) -> None:
+    def transfer_bookkeeping_to_gpu(self, include_token_to_input_ids: Optional[bool] = None) -> None:
         """Batch transfer CPU bookkeeping state to GPU staging buffers.
 
         Called after initialize_attention_state() and before the forward pass.
@@ -2335,7 +2424,20 @@ class DynamicInferenceContext(BaseInferenceContext):
         Request-level staging slots are refreshed from the persistent CPU
         tensors immediately before the H2D (GPU reads them at `[:n_active]`
         while CPU bookkeeping keeps them at `[paused_count:total_count)`).
+
+        Args:
+            include_token_to_input_ids (Optional[bool]): Whether to include the leading
+                ``token_to_input_ids`` region in the H2D. ``None`` (the default) derives
+                it from context state: the region is EXCLUDED only on the async path
+                when the next step's input ids already live on the single GPU buffer via
+                an in-place token scatter (C4) and this is a decode-only step -- so the
+                H2D never clobbers the scattered ids. When async is disabled this is
+                always ``True``, i.e. the H2D is the same full copy as on main.
         """
+        if include_token_to_input_ids is None:
+            include_token_to_input_ids = not (
+                self._decode_token_ids_live_on_gpu and self.is_decode_only()
+            )
         n_active = self.total_request_count - self.paused_request_count
         active_slice = slice(self.paused_request_count, self.total_request_count)
         padded_active = max(n_active, self.padded_active_request_count)
@@ -2372,7 +2474,27 @@ class DynamicInferenceContext(BaseInferenceContext):
         # Copying the whole (max_tokens + max_requests)-sized buffer including
         # unused slots is cheap (~71 KB total, ~3-5 us on PCIe Gen4) and saves
         # 8 redundant launch overheads vs. the prior per-field copies.
-        self.gpu_view._buf.copy_(self._cpu_bookkeeping_buf, non_blocking=True)
+        #
+        # C4: when the next-step input ids already live on the single GPU buffer
+        # (placed there by an in-place token scatter), exclude the leading
+        # token_to_input_ids region (`_token_ids_byte_count` bytes at offset 0) so
+        # the copy does not clobber them. The remainder of the buffer -- pos ids,
+        # block idx, request staging, MHA metadata, and (hybrid) mamba metadata --
+        # is still a single contiguous cudaMemcpyAsync.
+        if include_token_to_input_ids:
+            self.gpu_view._buf.copy_(self._cpu_bookkeeping_buf, non_blocking=True)
+        else:
+            tib = self._token_ids_byte_count
+            self.gpu_view._buf[tib:].copy_(self._cpu_bookkeeping_buf[tib:], non_blocking=True)
+
+        # Record the H2D completion fence on the single decode metadata buffer (async
+        # only). C4 only records it; the launch-before-commit pipeline (C5) is what
+        # waits on it (before reusing the pinned buffer / before relaunching).
+        if self.decode_metadata_buffer is not None:
+            if self._h2d_done_event is None:
+                self._h2d_done_event = torch.cuda.Event()
+            self._h2d_done_event.record()
+            self.decode_metadata_buffer.h2d_done_event = self._h2d_done_event
 
         # MHA metadata GPU views were already bound to state_data in
         # initialize_attention_state(); the H2D above populates the underlying
@@ -2383,8 +2505,350 @@ class DynamicInferenceContext(BaseInferenceContext):
             self.mamba_metadata.load_from_cpu(self._pending_mamba_transfer)
             self._pending_mamba_transfer = None
 
+    def scatter_decode_tokens_to_gpu(self, sampled_tokens_cuda: Tensor) -> None:
+        """In-place GPU scatter of the just-sampled ids into ``token_to_input_ids``.
+
+        For a plain (``num_speculative_tokens == 0``) steady-state decode transition,
+        the next step's input ids are exactly this step's sampled tokens, one per active
+        request in identity order -- the same values ``update_requests`` writes into the
+        CPU ``token_to_input_ids[:active_token_count]``. This writes them directly into
+        the single GPU metadata buffer with NO device->host round trip, so the next
+        step's coalesced H2D can exclude the token-id region (see
+        ``transfer_bookkeeping_to_gpu``). The buffer's captured graph reads
+        ``token_to_input_ids`` at its absolute address, which this scatter writes in
+        place; the buffer is never moved.
+
+        The caller is responsible for gating this to the clean steady-state decode case
+        (no finishes, no paused requests, decode-only, plain decode). For all other
+        transitions the legacy CPU write + full H2D path is used unchanged.
+        """
+        assert self.decode_metadata_buffer is not None, "scatter requires async scheduling"
+        assert self.num_speculative_tokens == 0, "C4 token scatter is plain-decode only"
+        n = self.active_token_count
+        dst = self.gpu_view.token_to_input_ids
+        # Identity scatter of the active rows; .copy_() handles the dtype cast (sampled
+        # ids may be int32/int64 while token_to_input_ids is int64). No .cpu() anywhere.
+        dst[:n].copy_(sampled_tokens_cuda[:n])
+
+    @staticmethod
+    def advance_decode_metadata_in_place(
+        *,
+        bs: int,
+        prev_kv_seq_lengths: Tensor,
+        committed_block_table: Tensor,
+        out_query_lengths: Tensor,
+        out_cu_query: Tensor,
+        out_kv_seq_lengths: Tensor,
+        out_cu_kv: Tensor,
+        out_block_table: Tensor,
+    ) -> None:
+        """Advance one plain decode step's MHA metadata IN PLACE (no full rebuild).
+
+        ``initialize_attention_state`` rebuilds the flash-attention MHA metadata from
+        scratch every step. For a plain (``num_speculative_tokens == 0``) decode step
+        whose active set and graph bucket are unchanged, the same result is reachable by
+        a cheap incremental advance of the *previous* step's metadata:
+
+        * ``query_lengths`` are all ``1`` and ``cu_query`` is ``[0, 1, 2, ...]`` -- both
+          invariant across plain decode steps.
+        * each request's ``kv_seq_length`` grows by exactly its (unit) query length, so
+          ``kv_seq_lengths[:bs] = prev_kv_seq_lengths[:bs] + 1`` and ``cu_kv`` is the
+          recomputed prefix sum.
+        * ``block_table`` is invariant except that a boundary-crossing request's last
+          entry points at its newly reserved block; both are captured by reading the
+          committed ``request_to_kv_block_ids`` (which ``update_requests`` already
+          advanced) -- exactly the source the from-scratch rebuild reads.
+
+        This is the mechanism the launch-before-commit prestage (C5) uses to build the
+        next step's metadata in the current forward's shadow. C4 lands and proves it
+        equals the from-scratch rebuild (see the unit battery) while the serial step
+        keeps using the rebuild as the authoritative source.
+
+        Args:
+            bs (int): the real (unpadded) decode request count.
+            prev_kv_seq_lengths (Tensor): the previous step's ``kv_seq_lengths[:bs]``.
+            committed_block_table (Tensor): the committed ``request_to_kv_block_ids`` rows
+                for the active slice (``[bs, max_kv_blocks]``).
+            out_* (Tensor): destination views (the CPU staging MHA fields). Padded rows are
+                left untouched (the caller pads them exactly as the rebuild does).
+        """
+        # query_lengths are unit for plain decode; cu_query = [0, 1, ..., bs].
+        out_query_lengths[:bs] = 1
+        out_cu_query[: bs + 1] = torch.arange(bs + 1, dtype=out_cu_query.dtype, device='cpu')
+
+        # kv_seq_lengths advance by the (unit) query length; cu_kv is the prefix sum.
+        out_kv_seq_lengths[:bs] = prev_kv_seq_lengths[:bs] + 1
+        out_cu_kv[0] = 0
+        if bs > 0:
+            out_cu_kv[1 : bs + 1] = torch.cumsum(out_kv_seq_lengths[:bs], dim=0)
+
+        # block_table tracks the committed physical KV block ids (advanced already by
+        # update_requests, including any boundary-crossing reallocation).
+        out_block_table[:bs] = committed_block_table[:bs]
+
+    def _boundary_crosser_local_indices(self) -> Tensor:
+        """Active-row indices of requests whose last KV block would overflow next step.
+
+        Uses the SAME condition ``update_requests`` applies to decide a request needs a new
+        block (``num_tokens_in_last_block >= block_size_tokens - 1 - num_speculative_tokens``).
+        Each such request needs exactly one new KV block when the next forward runs. Returned
+        indices are relative to the active slice (``[paused_request_count, total_request_count)``).
+        Pure read; mutates nothing.
+        """
+        active_request_count = self.total_request_count - self.paused_request_count
+        if active_request_count <= 0:
+            return torch.empty(0, dtype=torch.long, device='cpu')
+        active_slice = slice(self.paused_request_count, self.total_request_count)
+        num_tokens_in_last_block = self.request_last_kv_block_offset[active_slice]
+        threshold = self.block_size_tokens - 1 - self.num_speculative_tokens
+        return torch.nonzero(num_tokens_in_last_block >= threshold, as_tuple=True)[0]
+
+    def _decode_crossers_within_window(self, lookahead_steps: int) -> int:
+        """Count active requests that would cross a KV block boundary within the next
+        ``lookahead_steps`` plain-decode steps.
+
+        Uses the SAME boundary condition as ``update_requests`` /
+        ``_boundary_crosser_local_indices`` (``num_tokens_in_last_block >= block_size_tokens
+        - 1 - num_speculative_tokens``), shifted by ``lookahead_steps - 1`` so a request
+        within ``lookahead_steps`` unit-query appends of its block boundary is counted.
+
+        This is the look-ahead the *speculative* launch-before-commit prestage needs: it
+        builds the forward AFTER the pending (not-yet-committed) decode step, so the predicted
+        block table is only invariant if NEITHER the pending commit NOR that forward crosses a
+        boundary. When any request would cross within the window the prestage is ineligible and
+        the engine takes a synchronous step (where the boundary block is allocated normally).
+        Pure read; mutates nothing.
+        """
+        active_request_count = self.total_request_count - self.paused_request_count
+        if active_request_count <= 0:
+            return 0
+        active_slice = slice(self.paused_request_count, self.total_request_count)
+        num_tokens_in_last_block = self.request_last_kv_block_offset[active_slice]
+        threshold = self.block_size_tokens - 1 - self.num_speculative_tokens - (lookahead_steps - 1)
+        return int((num_tokens_in_last_block >= threshold).sum().item())
+
+    def build_launch_signals(
+        self,
+        *,
+        pending_admission: bool = False,
+        resume_pending: bool = False,
+        evict_pending: bool = False,
+        forced_pause_overflow: bool = False,
+        graph_recapture: bool = False,
+    ) -> "LaunchSignals":
+        """Build the static launch-eligibility signals from the *committed* context state.
+
+        Computes the facts ``classify_launch_eligibility`` (design 1.2 / 1.9) needs to decide
+        whether the next decode step may be launched speculatively before its commit. Only facts
+        derivable from committed state + KV headroom are computed here; engine-driven layout
+        signals (admission / resume / evict / forced-pause / graph recapture) are passed in by
+        the caller and default off.
+
+        A finish is *absorbable* (its row is discarded, never re-run), so it is deliberately NOT
+        a signal -- and the KV-headroom check counts only boundary crossers from the committed
+        active set, never a same-step finish's soon-to-free block. The check uses the free pool
+        only (``get_active_avail``), the conservative choice: when unsure, prefer a sync step.
+        """
+        from megatron.core.inference.engines.step_transaction import LaunchSignals
+
+        active_request_count = self.total_request_count - self.paused_request_count
+        chunked_prefill_active = self.get_index_of_chunked_prefill_request(safe=True) != -1
+        kv_blocks_needed = int(self._boundary_crosser_local_indices().numel())
+        kv_reservation_fits = self.kv_block_allocator.get_active_avail() >= kv_blocks_needed
+        return LaunchSignals(
+            decode_only=self.is_decode_only(),
+            active_request_count=active_request_count,
+            using_cuda_graph=self.using_cuda_graph_this_step(),
+            pending_admission=pending_admission,
+            resume_pending=resume_pending,
+            evict_pending=evict_pending,
+            forced_pause_overflow=forced_pause_overflow,
+            chunked_prefill_active=chunked_prefill_active,
+            graph_recapture=graph_recapture,
+            mtp_layout_change=self.num_speculative_tokens > 0,
+            kv_reservation_fits=kv_reservation_fits,
+        )
+
+    def prestage_next_decode_step_into_cpu_staging(
+        self,
+        *,
+        pending_admission: bool = False,
+        resume_pending: bool = False,
+        evict_pending: bool = False,
+        forced_pause_overflow: bool = False,
+        graph_recapture: bool = False,
+        speculate_pending_decode_commit: bool = False,
+        snapshot_survival_mask: Optional[Tensor] = None,
+    ) -> "PrestagedDecodePlan":
+        """Build the next decode step's launch plan into the CPU staging buffer.
+
+        Speculating no finish this step, predict the next forward's plan from the *committed*
+        layout and:
+
+        ``speculate_pending_decode_commit`` switches between the two plans the pipeline needs:
+
+        * ``False`` (default): build the metadata for the forward that runs against the *current*
+          committed layout -- the immediately-next forward (validated == ``initialize_attention_state``).
+        * ``True``: the launch-before-commit plan (design 1.1 step 2 -- "advance +1 token,
+          speculating no finish this step"). The current decode step's ``update_requests`` is
+          deferred, so the launched forward consumes the layout the pending commit *will* produce;
+          predict it by advancing each active request's kv length by its (unit) query length before
+          building the next forward's metadata. Only valid when no request crosses a KV block
+          boundary within the 2-step speculative window (the pending commit + the launched forward);
+          otherwise the predicted block table would change and the plan is ineligible
+          (``SPECULATIVE_BOUNDARY_WINDOW``) so the engine takes a synchronous step.
+
+        * classify launch eligibility from committed state + KV headroom; if ineligible, return
+          an empty plan carrying the static skip reason (no staging writes, no leases);
+        * snapshot the pre-compaction active request ids the launched forward is consumed by
+          (consume-by-request-id, never by row);
+        * build the next forward's MHA metadata into the CPU *staging* MHA views via the C4
+          in-place advance -- ``prev_kv_seq_lengths = request_kv_length_offsets`` so the advance's
+          ``+1`` yields ``kv_offsets + query_lengths`` (the decode rebuild formula), robust to the
+          per-step attention-state reset;
+        * record the read-only lease manifest (current last-block KV ids, the boundary crossers
+          that would each need exactly one new block, mamba slots).
+
+        MUST NOT mutate any live CPU tensor, the KV/mamba allocators, or the single GPU buffer:
+        it writes only the staging buffer and clones the request-id snapshot. Actual allocation /
+        boundary-block adoption + the two-step retire are performed by the overlap launch path
+        that consumes the plan (a later commit).
+        """
+        from megatron.core.inference.engines.step_transaction import (
+            LaunchGateReason,
+            PrestagedDecodePlan,
+            classify_launch_eligibility,
+        )
+
+        assert (
+            self.enable_async_scheduling and self.decode_metadata_buffer is not None
+        ), "prestage requires async scheduling"
+
+        signals = self.build_launch_signals(
+            pending_admission=pending_admission,
+            resume_pending=resume_pending,
+            evict_pending=evict_pending,
+            forced_pause_overflow=forced_pause_overflow,
+            graph_recapture=graph_recapture,
+        )
+        decision = classify_launch_eligibility(signals)
+        if not decision.eligible:
+            return PrestagedDecodePlan(
+                step_id=self.step_count, eligible=False, skip_reason=decision.reason
+            )
+
+        # Launch-before-commit (speculative): the launched forward consumes the layout the
+        # deferred current-step commit will produce, so the predicted block table is only
+        # invariant when no request crosses a boundary within the 2-step window. If one does,
+        # fall back to a synchronous step (where the boundary block is allocated normally).
+        if speculate_pending_decode_commit and self._decode_crossers_within_window(2) > 0:
+            return PrestagedDecodePlan(
+                step_id=self.step_count,
+                eligible=False,
+                skip_reason=LaunchGateReason.SPECULATIVE_BOUNDARY_WINDOW,
+            )
+
+        bs = self.total_request_count - self.paused_request_count
+        active_slice = slice(self.paused_request_count, self.total_request_count)
+
+        # Snapshot the pre-compaction active request-id set (consume-by-request-id). Clone so a
+        # later compaction of the live request_ids never perturbs the snapshot.
+        snapshot_request_ids = self.request_ids[active_slice].detach().clone()
+
+        # C5: pre-exclude host-known max-length finishers from the launch snapshot. A request the
+        # host already knows will reach max_sequence_length at the pending commit is freed at its
+        # OWN commit (host-deterministic, no D2H) and must never ride the speculative forward, so
+        # it is dropped from the consume-by-request-id snapshot here. ``snapshot_survival_mask`` is
+        # the caller's ``_host_maxlen_finish_mask`` for the pending commit (1 = survives) over the
+        # active slice in row order. NOTE: the launch is also gated on the max-length half being
+        # clean (controller), so on any step that actually launches no request is excluded -- this
+        # narrowing is vacuous there (byte-identical to no exclusion) and is the seam that keeps
+        # max-length exactly gated under the C6 EOS ungate.
+        if snapshot_survival_mask is not None:
+            survive = snapshot_survival_mask[:bs].to(dtype=torch.bool, device=snapshot_request_ids.device)
+            snapshot_request_ids = snapshot_request_ids[survive]
+
+        # Base kv lengths the next forward is built on. The non-speculative plan builds the
+        # immediately-next forward from the committed offsets (advance's +1 gives the unit query).
+        # The speculative plan predicts the deferred current-step commit first: each active
+        # request's kv length grows by its (unit) query length, so the launched forward sees
+        # request_kv_length_offsets + query_lengths as its base (advance's +1 then adds its own
+        # query). Boundary-gated above, so the block table is invariant either way.
+        prev_kv_seq_lengths = self.request_kv_length_offsets[active_slice]
+        if speculate_pending_decode_commit:
+            prev_kv_seq_lengths = prev_kv_seq_lengths + self.request_query_lengths[active_slice]
+
+        # Build the next forward's MHA metadata into the STAGING views (never live / GPU). For
+        # plain decode, query_lengths == 1, so request_kv_length_offsets + 1 == kv_offsets +
+        # query_lengths -- exactly the rebuild's kv_seq_lengths.
+        self.advance_decode_metadata_in_place(
+            bs=bs,
+            prev_kv_seq_lengths=prev_kv_seq_lengths,
+            committed_block_table=self.request_to_kv_block_ids[active_slice],
+            out_query_lengths=self._staging_mha_query_lengths,
+            out_cu_query=self._staging_mha_cu_query_seq_lengths,
+            out_kv_seq_lengths=self._staging_mha_kv_seq_lengths,
+            out_cu_kv=self._staging_mha_cu_kv_seq_lengths,
+            out_block_table=self._staging_mha_block_table,
+        )
+
+        # Read-only lease manifest: the KV blocks + mamba slots the forward would touch, and the
+        # boundary crossers that would each need exactly one new block (as (request_id, column)).
+        kv_block_leases = [
+            int(b) for b in self.request_last_kv_block_id[active_slice].tolist() if int(b) >= 0
+        ]
+        reserved_boundary_blocks = []
+        for li in self._boundary_crosser_local_indices().tolist():
+            row = self.paused_request_count + li
+            req_id = int(self.request_ids[row].item())
+            block_column = int(self.request_kv_block_counts[row].item())
+            reserved_boundary_blocks.append((req_id, block_column))
+        mamba_slot_leases = []
+        if self.is_hybrid_model and self.mamba_metadata is not None:
+            mamba_slot_leases = [
+                int(s)
+                for s in self.mamba_metadata.request_to_mamba_state_idx[active_slice].tolist()
+                if int(s) >= 0
+            ]
+
+        return PrestagedDecodePlan(
+            step_id=self.step_count,
+            eligible=True,
+            snapshot_request_ids=snapshot_request_ids,
+            active_request_count=bs,
+            kv_block_leases=kv_block_leases,
+            reserved_boundary_blocks=reserved_boundary_blocks,
+            mamba_slot_leases=mamba_slot_leases,
+            kv_blocks_needed=len(reserved_boundary_blocks),
+        )
+
+    def publish_prepared_decode_plan(self, plan: "PrestagedDecodePlan") -> None:
+        """Swap a prestaged plan's staging MHA metadata into the live buffer + token-excluded H2D.
+
+        The launch-before-commit "publish": copy the staging MHA byte-region into the live
+        coalesced buffer (so the live ``_cpu_mha_*`` views now hold the predicted next step),
+        then issue the single coalesced H2D with the token-id region EXCLUDED (the sampled ids
+        are scattered onto the single GPU buffer separately, C4). For an ineligible plan this is a
+        no-op.
+
+        This commit lands the publish *mechanic* and validates it produces the same live MHA
+        region as a from-scratch rebuild. Wiring publish into the live forward-launch ordering --
+        so it runs in the current forward's shadow before the next launch -- is the overlap
+        commit's job.
+        """
+        if not plan.eligible:
+            return
+        assert self.decode_metadata_buffer is not None, "publish requires async scheduling"
+        s, e = self._mha_region_byte_start, self._mha_region_byte_end
+        self._cpu_bookkeeping_buf[s:e].copy_(self._cpu_staging_buf[s:e])
+        self.transfer_bookkeeping_to_gpu(include_token_to_input_ids=False)
+
     def reset_tensors(self) -> None:
         """Fill all bookkeeping tensors with sentinel values."""
+
+        # A full reset clears the CPU token ids; the GPU token region is no longer the
+        # authoritative source, so the next H2D must include it again (C4).
+        self._decode_token_ids_live_on_gpu = False
 
         # Reset request indexes.
         self.request_ids.fill_(-1)
