@@ -1,36 +1,34 @@
 # Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
 
-import ast
-import builtins
 import dataclasses
-import enum
+import typing
+import types
+from typing import Any, Callable, Optional
+from argparse import ArgumentParser, _ArgumentGroup, Namespace
 import inspect
 import itertools
-import types
-import typing
-import warnings
-from argparse import ArgumentParser, Namespace, _ArgumentGroup
+import builtins
+import ast
+import enum
 from dataclasses import Field, fields
-from typing import Any, Callable, Optional
-
-import torch
+import warnings
 import torch.nn.functional as F
+import torch
 
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.spec_utils import import_module
+
 from megatron.training.config import (
-    CheckpointConfig,
     DistributedInitConfig,
-    LoggerConfig,
     PretrainConfigContainer,
-    ProfilingConfig,
-    RerunStateMachineConfig,
-    RNGConfig,
     SchedulerConfig,
-    StragglerDetectionConfig,
     TokenizerConfig,
     TrainingConfig,
     ValidationConfig,
+    RNGConfig,
+    LoggerConfig,
+    StragglerDetectionConfig,
+    RerunStateMachineConfig, CheckpointConfig, ProfilingConfig
 )
 from megatron.training.models import HybridModelConfig, GPTModelConfig
 # TODO: support arg renames
@@ -274,13 +272,13 @@ class ArgumentGroupFactory:
 def core_transformer_config_from_args(args, config_class=None):
     from megatron.core.activations import squared_relu
     from megatron.core.fusions.fused_bias_geglu import quick_gelu
-    from megatron.core.quantization.utils import (
-        kitchen_quantization_recipe_config,
-        load_quantization_recipe,
-    )
     from megatron.core.transformer import MLATransformerConfig
     from megatron.core.transformer.heterogeneous.heterogeneous_config import (
         HeterogeneousTransformerConfig,
+    )
+    from megatron.core.quantization.utils import (
+        kitchen_quantization_recipe_config,
+        load_quantization_recipe,
     )
 
     # Config class.
