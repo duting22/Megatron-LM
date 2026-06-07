@@ -164,28 +164,17 @@ class GPTModel(LanguageModule):
             )
 
         if self.position_embedding_type == 'rope' and not self.config.multi_latent_attention:
-            _dual_rope = (
-                getattr(self.config, 'sliding_window_rope_base', None) is not None
-                and getattr(self.config, 'full_attention_rope_base', None) is not None
+            self.rotary_pos_emb = RotaryEmbedding(
+                kv_channels=self.config.kv_channels,
+                rotary_percent=rotary_percent,
+                rotary_interleaved=self.config.rotary_interleaved,
+                seq_len_interpolation_factor=seq_len_interpolation_factor,
+                rotary_base=rotary_base,
+                rope_scaling=rope_scaling,
+                rope_scaling_factor=rope_scaling_factor,
+                use_cpu_initialization=self.config.use_cpu_initialization,
+                cp_group=self.pg_collection.cp,
             )
-            if _dual_rope:
-                raise ValueError(
-                    "Dual RoPE (sliding_window_rope_base + full_attention_rope_base) is a "
-                    "model-specific feature. Provide a custom rotary_pos_emb via the model "
-                    "provider (e.g. Megatron Bridge) instead of using GPTModel directly."
-                )
-            else:
-                self.rotary_pos_emb = RotaryEmbedding(
-                    kv_channels=self.config.kv_channels,
-                    rotary_percent=rotary_percent,
-                    rotary_interleaved=self.config.rotary_interleaved,
-                    seq_len_interpolation_factor=seq_len_interpolation_factor,
-                    rotary_base=rotary_base,
-                    rope_scaling=rope_scaling,
-                    rope_scaling_factor=rope_scaling_factor,
-                    use_cpu_initialization=self.config.use_cpu_initialization,
-                    cp_group=self.pg_collection.cp,
-                )
 
         elif self.position_embedding_type == 'yarn':
             self.rotary_pos_emb = YarnRotaryEmbedding(
@@ -232,6 +221,7 @@ class GPTModel(LanguageModule):
             pg_collection=self.pg_collection,
             vp_stage=vp_stage,
         )
+
         if self.mtp_process:
             self.mtp = MultiTokenPredictionBlock(
                 config=self.config,
@@ -342,8 +332,6 @@ class GPTModel(LanguageModule):
                     f"input_ids shape {input_ids.shape}"
                 )
             decoder_input = self.embedding(input_ids=input_ids, position_ids=position_ids)
-            if getattr(self.config, 'scale_embeddings_by_hidden_size', False):
-                decoder_input = decoder_input * (self.config.hidden_size ** 0.5)
             if padding_mask is not None and self.config.sequence_parallel:
                 padding_mask = (
                     tensor_parallel.scatter_to_sequence_parallel_region(
@@ -472,11 +460,13 @@ class GPTModel(LanguageModule):
             rotary_pos_sin,
             sequence_len_offset,
             padding_mask,
-            None,  # per_layer_inputs placeholder (model-specific; inject via extra_block_kwargs)
         )
         if rotary_pos_cos_sin is not None:
             # only in the case of flashinfer fused rope will we
             # return this extra tensor
+            # this is for backwards compatibility with
+            # legacy unit tests, which break if you
+            # return a 7 tuple instead of 6.
             preproc_output += (rotary_pos_cos_sin,)
 
         return preproc_output
@@ -565,10 +555,9 @@ class GPTModel(LanguageModule):
             rotary_pos_sin,
             sequence_len_offset,
             padding_mask,
-            _per_layer_inputs,
-        ) = preproc_output[:7]
+        ) = preproc_output[:6]
 
-        rotary_pos_cos_sin = preproc_output[7] if len(preproc_output) == 8 else None
+        rotary_pos_cos_sin = preproc_output[6] if len(preproc_output) == 7 else None
 
         # Run decoder.
         hidden_states = self.decoder(

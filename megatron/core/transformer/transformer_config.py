@@ -162,10 +162,6 @@ class TransformerConfig(ModelParallelConfig):
     """Projection weights dimension in multi-head attention. This is set to hidden_size //
     num_attention_heads if not provided."""
 
-    num_global_query_groups: Optional[int] = None
-    """Number of query groups for full-attention layers. When None, full-attention layers use
-    num_query_groups."""
-
     hidden_dropout: float = 0.1
     """Dropout probability for transformer hidden state."""
 
@@ -233,9 +229,6 @@ class TransformerConfig(ModelParallelConfig):
     """Frequency of full attention layers among sliding window attention layers. Accepts either:
     - An integer N: Represents a (N-1):1 ratio, one full attention layer after (N-1) SWA layers.
     - A list that defines a custom pattern, e.g.: [1,1,1,1,0,0,0,0], where 1 represents SWA. """
-
-    scale_embeddings_by_hidden_size: bool = False
-    """Scale token embeddings by sqrt(hidden_size)."""
 
     normalization: Literal['LayerNorm', 'RMSNorm'] = "LayerNorm"
     """Which norm to use for normalization layers, valid options are `LayerNorm` and `RMSNorm`."""
