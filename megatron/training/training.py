@@ -2578,7 +2578,8 @@ def training_log(
         elapsed_time = timers('interval-time').elapsed(barrier=True, reset=should_reset)
         elapsed_time_per_iteration = elapsed_time / total_iterations
 
-        throughput = num_floating_point_operations(args, batch_size) / (
+        _flops_fn = getattr(args, 'multimodal_flops_fn', None) or num_floating_point_operations
+        throughput = _flops_fn(args, batch_size) / (
             elapsed_time_per_iteration * 10**12 * args.world_size
         )
 
@@ -3597,7 +3598,9 @@ def train(
         else:
             assert num_skipped_samples_in_batch == 0
         args.skipped_train_samples += num_skipped_samples_in_batch
-        num_floating_point_operations_in_batch = num_floating_point_operations(args, batch_size)
+        # Use custom multimodal FLOPS function if registered, otherwise default LLM-only.
+        _flops_fn = getattr(args, 'multimodal_flops_fn', None) or num_floating_point_operations
+        num_floating_point_operations_in_batch = _flops_fn(args, batch_size)
         num_floating_point_operations_so_far += num_floating_point_operations_in_batch
         num_floating_point_operations_since_last_log_event += num_floating_point_operations_in_batch
 
@@ -4271,9 +4274,9 @@ def build_train_valid_test_data_iterators(build_train_valid_test_datasets_provid
         elif dataloader_type == "external":
             # External dataloader is passed through. User is expected to define how to iterate.
             if isinstance(dataloader, list):
-                return [RerunDataIterator(d) for d in dataloader]
+                return [RerunDataIterator(iter(d)) for d in dataloader]
             else:
-                return RerunDataIterator(dataloader)
+                return RerunDataIterator(iter(dataloader))
         else:
             raise RuntimeError("unexpected dataloader type")
 
