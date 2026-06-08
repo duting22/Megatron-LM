@@ -142,9 +142,7 @@ class TestGatedDeltaNet:
     def test_gpu_forward(self):
         gdn = self.gdn
 
-        micro_batch_size = (
-            1 if (self.cp_comm_type == "all_gather" and self.cp_size > 1) else 2
-        )
+        micro_batch_size = 2
         seq_length = 64
         hidden_states = torch.ones(
             (seq_length // self.sp_size // self.cp_size, micro_batch_size, gdn.config.hidden_size),

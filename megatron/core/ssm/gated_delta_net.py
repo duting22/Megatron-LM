@@ -239,8 +239,9 @@ class GatedDeltaNet(MegatronModule):
         # fresh tensors whose memory pointers are baked into the captured graph;
         # on the next call those tensors are reallocated, leaving the replayed
         # graph pointing at stale memory. For non-packed (SBHD) input the
-        # cu_seqlens is fully determined by the (static) global sequence length,
-        # so we cache the (cu_seqlens, cp_context) pair keyed on seq_len_global.
+        # cu_seqlens is fully determined by the (static) global sequence length
+        # and batch size, so we cache the (cu_seqlens, cp_context) pair keyed on
+        # both values.
         self._all_gather_cp_context_cache = {}
 
         self.reset_parameters()
@@ -371,14 +372,19 @@ class GatedDeltaNet(MegatronModule):
 
         if cp_size_all_gather > 1:
             if cu_seqlens_q is None:
-                # Non-packed input: the only source of cu_seqlens is the static
-                # global sequence length. Cache both the cu_seqlens tensor and
-                # the resulting all-gather CP context so we don't reallocate them on
-                # every forward — those reallocations break CUDA graph capture.
-                cached = self._all_gather_cp_context_cache.get(seq_len_global)
+                # Non-packed input: the only sources of cu_seqlens are the static
+                # global sequence length and batch size. Cache both the cu_seqlens
+                # tensor and the resulting all-gather CP context so we don't
+                # reallocate them on every forward — those reallocations break
+                # CUDA graph capture.
+                cache_key = (seq_len_global, batch)
+                cached = self._all_gather_cp_context_cache.get(cache_key)
                 if cached is None:
-                    cached_cu_seqlens = torch.tensor(
-                        [0, seq_len_global], device=torch.cuda.current_device(), dtype=torch.long
+                    cached_cu_seqlens = (
+                        torch.arange(
+                            batch + 1, device=torch.cuda.current_device(), dtype=torch.long
+                        )
+                        * seq_len_global
                     )
                     cached_ctx = build_cp_context(
                         cu_seqlens=cached_cu_seqlens,
@@ -386,7 +392,7 @@ class GatedDeltaNet(MegatronModule):
                         conv1d_kernel_size=self.conv_kernel_dim,
                     )
                     cached = (cached_cu_seqlens, cached_ctx)
-                    self._all_gather_cp_context_cache[seq_len_global] = cached
+                    self._all_gather_cp_context_cache[cache_key] = cached
                 cu_seqlens_q, all_gather_cp_context = cached
             else:
                 all_gather_cp_context = build_cp_context(
@@ -481,11 +487,24 @@ class GatedDeltaNet(MegatronModule):
         beta = beta.reshape(batch, seq_len_post_a2a, -1)
         alpha = alpha.reshape(batch, seq_len_post_a2a, -1)
 
+        kernel_batch = batch
+        kernel_seq_len = seq_len_post_a2a
+        if cp_size_all_gather > 1 and packed_seq_params is None and batch > 1:
+            # FLA CP kernels require a single batch dimension. Treat regular
+            # SBHD micro-batch samples as packed sequences while preserving the
+            # original output layout after the kernel.
+            kernel_batch = 1
+            kernel_seq_len = batch * seq_len_post_a2a
+            qkv = qkv.reshape(kernel_batch, kernel_seq_len, -1)
+            gate = gate.reshape(kernel_batch, kernel_seq_len, -1, self.value_head_dim)
+            beta = beta.reshape(kernel_batch, kernel_seq_len, -1)
+            alpha = alpha.reshape(kernel_batch, kernel_seq_len, -1)
+
         # Convolution on qkv
         nvtx_range_push(suffix="conv1d")
         assert (
-            qkv.shape[1] == seq_len_post_a2a
-        ), f"Shape mismatch: {qkv.shape[1]=} != {seq_len_post_a2a=}"
+            qkv.shape[1] == kernel_seq_len
+        ), f"Shape mismatch: {qkv.shape[1]=} != {kernel_seq_len=}"
         qkv_channels_split_sections = [
             self.qk_dim_local_tp,
             self.qk_dim_local_tp,
@@ -538,7 +557,7 @@ class GatedDeltaNet(MegatronModule):
         # Prepare QKV tensors (split, reshape, L2 norm, repeat_interleave, contiguous)
         nvtx_range_push(suffix="prepare_qkv_for_gated_delta_rule")
         query, key, value, gate, beta, alpha = self._prepare_qkv_for_gated_delta_rule(
-            qkv, gate, beta, alpha, batch, seq_len_post_a2a, cp_size_a2a=cp_size_a2a
+            qkv, gate, beta, alpha, kernel_batch, kernel_seq_len, cp_size_a2a=cp_size_a2a
         )
         nvtx_range_pop(suffix="prepare_qkv_for_gated_delta_rule")
 
