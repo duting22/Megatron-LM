@@ -27,6 +27,9 @@ except ImportError:
 
 # Intra-layer model parallel group that the current rank belongs to.
 _TENSOR_MODEL_PARALLEL_GROUP = None
+# Generalized tensor parallelism group that the current rank belongs to.
+_GENERALIZED_TENSOR_PARALLEL_REMAT_GROUP = None
+_GENERALIZED_TENSOR_PARALLEL_REMAT_GLOBAL_RANKS = None
 # Inter-layer model parallel group that the current rank belongs to.
 _PIPELINE_MODEL_PARALLEL_GROUP = None
 # Model parallel group (both intra- and pipeline) that the current rank belongs to.
@@ -50,6 +53,9 @@ _TENSOR_AND_DATA_PARALLEL_GROUP = None
 # _EXPERT_TENSOR denotes tensor parallelism of expert which splits tensor across the group.
 # _EXPERT_DATA denotes data parallelism of expert which replicates weight across the group.
 
+# Expert generalized tensor parallelism group that current rank belongs to.
+_EXPERT_GENERALIZED_TENSOR_PARALLEL_REMAT_GROUP = None
+_EXPERT_GENERALIZED_TENSOR_PARALLEL_REMAT_GLOBAL_RANKS = None
 # Expert model parallel group that current rank belongs to.
 _EXPERT_MODEL_PARALLEL_GROUP = None
 # Expert tensor parallel group that current rank belongs to.
@@ -60,10 +66,15 @@ _EXPERT_TENSOR_AND_MODEL_PARALLEL_GROUP = None
 _EXPERT_TENSOR_MODEL_PIPELINE_PARALLEL_GROUP = None
 # Expert data parallel group
 _EXPERT_DATA_PARALLEL_GROUP = None
+_EXPERT_DATA_PARALLEL_GROUP_WITH_GTP = None
 _EXPERT_DATA_PARALLEL_GROUP_GLOO = None
 _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP = None
 _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP_GLOO = None
 _INTER_PARTIAL_EXPERT_DATA_PARALLEL_GROUP = None
+# Partial expert DP group with EGTP peers excluded — per-distopt-instance slice
+# of true expert-weight replicas. Mirrors _INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP_WITH_GTP
+# on the dense side.
+_INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP_WITH_GTP = None
 # Parallel state values changed on the fly
 _MPU_EXPERT_MODEL_PARALLEL_WORLD_SIZE = None
 _MPU_EXPERT_MODEL_PARALLEL_RANK = None
@@ -118,6 +129,10 @@ _HIERARCHICAL_CONTEXT_PARALLEL_GROUPS = None
 # Hybrid context parallel groups
 _HYBRID_DP_CP_GROUPS = {}
 
+# Data parallel group information with generalized tensor parallel accounted for.
+_DATA_PARALLEL_GROUP_WITH_GTP = None
+_DATA_PARALLEL_GROUP_WITH_CP_WITH_GTP = None
+
 # Data parallel group information with context parallel combined.
 _DATA_PARALLEL_GROUP_WITH_CP = None
 _DATA_PARALLEL_GROUP_WITH_CP_GLOO = None
@@ -126,6 +141,10 @@ _DATA_PARALLEL_GLOBAL_RANKS_WITH_CP = None
 # Partial Data parallel group information with context parallel combined.
 _INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP = None
 _INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP_GLOO = None
+
+# Partial Data parallel group information with context parallel combined and GTP peers
+# excluded. Reaches only true weight-replica ranks within one distributed-optimizer instance.
+_INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP_WITH_GTP = None
 
 # combined parallel group of TP and CP
 _TENSOR_AND_CONTEXT_PARALLEL_GROUP = None
@@ -554,6 +573,8 @@ def initialize_model_parallel(
     hierarchical_context_parallel_sizes: Optional[List[int]] = None,
     hybrid_context_parallel: bool = False,
     expert_model_parallel_size: int = 1,
+    gtp_remat_size: int = 1,
+    expert_gtp_remat_size: int = 1,
     num_distributed_optimizer_instances: int = 1,
     expert_tensor_parallel_size: Optional[int] = None,
     nccl_communicator_config_path: Optional[str] = None,
@@ -632,6 +653,21 @@ def initialize_model_parallel(
         expert_model_parallel_size (int, default = 1):
             The number of Mixture of Experts parallel GPUs in each expert
             parallel group.
+
+        gtp_remat_size (int, default = 1):
+            Generalized tensor parallelism with weight rematerialization (GTP).
+            Shards model weights along ``out_features`` across this many ranks;
+            each weight is rematerialized independently (per-weight, not per-
+            layer) via async all-gather on every forward AND backward pass.
+            Carved out of the data-parallel axis. Maps to the dataclass field
+            ``ModelParallelConfig.generalized_tensor_parallel_remat_size``.
+
+        expert_gtp_remat_size (int, default = 1):
+            Expert-side counterpart of ``gtp_remat_size`` — shards routed-expert
+            weights along ``out_features`` and rematerializes per-weight on
+            every forward AND backward pass. Carved out of the expert data-
+            parallel axis. Independent from ``gtp_remat_size``. Maps to
+            ``ModelParallelConfig.expert_generalized_tensor_parallel_remat_size``.
 
         num_distributed_optimizer_instances (int, default = 1):
             The number of distributed optimizer replicas across the data-
@@ -737,6 +773,13 @@ def initialize_model_parallel(
 
     data_parallel_size: int = world_size // model_size
 
+    if (data_parallel_size * context_parallel_size) % gtp_remat_size != 0:
+        raise RuntimeError(
+            f"data_parallel_size * context_parallel_size "
+            f"({data_parallel_size * context_parallel_size}) is not divisible by "
+            f"gtp_remat_size ({gtp_remat_size})"
+        )
+
     if virtual_pipeline_model_parallel_size is not None:
         if not pipeline_model_parallel_size > 1:
             raise RuntimeError(
@@ -789,6 +832,12 @@ def initialize_model_parallel(
             f"world_size ({world_size}) is not divisible by expert_tensor_model_pipeline_parallel size ({expert_tensor_model_pipeline_parallel_size})"
         )
 
+    if expert_data_parallel_size % expert_gtp_remat_size != 0:
+        raise RuntimeError(
+            f"expert_data_parallel_size ({expert_data_parallel_size}) is not divisible by "
+            f"expert_gtp_remat_size ({expert_gtp_remat_size})"
+        )
+
     # TODO: support expert specific ordering
     expert_decoder_rank_generator = RankGenerator(
         tp=expert_tensor_parallel_size,
@@ -832,6 +881,27 @@ def initialize_model_parallel(
     intra_partial_data_parallel_size = (
         data_parallel_size * context_parallel_size
     ) // num_distributed_optimizer_instances
+
+    # Build the generalized tensor parallel groups.
+    # GTP overlaps with the CP-DP domain because GTP only shards weights
+    # while CP only shards activations — they are independent and can share ranks.
+    global _GENERALIZED_TENSOR_PARALLEL_REMAT_GROUP
+    global _GENERALIZED_TENSOR_PARALLEL_REMAT_GLOBAL_RANKS
+    assert (
+        _GENERALIZED_TENSOR_PARALLEL_REMAT_GROUP is None
+    ), "generalized tensor parallel group is already initialized"
+    for cp_dp_ranks in decoder_rank_generator.get_ranks('cp-dp'):
+        for i in range(0, len(cp_dp_ranks), gtp_remat_size):
+            gtp_ranks = cp_dp_ranks[i : i + gtp_remat_size]
+            group = create_group(
+                gtp_ranks,
+                timeout=timeout,
+                pg_options=get_nccl_options("ps", nccl_comm_cfgs),
+                group_desc="GENERALIZED_TENSOR_PARALLEL_REMAT_GROUP",
+            )
+            if rank in gtp_ranks:
+                _GENERALIZED_TENSOR_PARALLEL_REMAT_GROUP = group
+                _GENERALIZED_TENSOR_PARALLEL_REMAT_GLOBAL_RANKS = gtp_ranks
 
     # Set NCCL_COLLNET_ENABLE to 1 to enable SHARP for the dp group.
     if sharp_enabled_group == "dp":
@@ -950,6 +1020,79 @@ def initialize_model_parallel(
             _DATA_PARALLEL_GROUP_GLOO = group_gloo
             _DATA_PARALLEL_GLOBAL_RANKS = ranks
 
+    # Build DP groups with generalized tensor parallel accounted for.
+    # with_gtp DP = only ranks that share the same GTP-rank (true weight replicas).
+    global _DATA_PARALLEL_GROUP_WITH_GTP
+    global _DATA_PARALLEL_GROUP_WITH_CP_WITH_GTP
+    global _INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP_WITH_GTP
+    if gtp_remat_size > 1:
+        # Build rank→gtp_rank mapping.
+        rank_to_gtp_rank = {}
+        for cp_dp_ranks in decoder_rank_generator.get_ranks('cp-dp'):
+            for i in range(0, len(cp_dp_ranks), gtp_remat_size):
+                gtp_chunk = cp_dp_ranks[i : i + gtp_remat_size]
+                for gtp_rank_idx, r in enumerate(gtp_chunk):
+                    rank_to_gtp_rank[r] = gtp_rank_idx
+
+        # DP-only with GTP: create one group per (dp_group, gtp_rank) pair.
+        # All ranks must participate in every create_group call (collective).
+        for dp_ranks in decoder_rank_generator.get_ranks('dp'):
+            for gtp_rank_val in range(gtp_remat_size):
+                dp_gtp_ranks = [r for r in dp_ranks if rank_to_gtp_rank[r] == gtp_rank_val]
+                group = create_group(
+                    dp_gtp_ranks,
+                    timeout=timeout,
+                    pg_options=get_nccl_options("dp_gtp", nccl_comm_cfgs),
+                    group_desc="DATA_PARALLEL_GROUP_WITH_GTP",
+                )
+                if rank in dp_gtp_ranks:
+                    _DATA_PARALLEL_GROUP_WITH_GTP = group
+
+        # DP-CP with GTP. Also build the partial (per-distopt-instance) split when
+        # multi-instance distopt is enabled, so callers can hold one slice of the
+        # GTP-excluded DP-CP set without the GTP peers leaking in.
+        for dp_cp_ranks in decoder_rank_generator.get_ranks('dp-cp'):
+            for gtp_rank_val in range(gtp_remat_size):
+                dp_cp_gtp_ranks = [r for r in dp_cp_ranks if rank_to_gtp_rank[r] == gtp_rank_val]
+                group = create_group(
+                    dp_cp_gtp_ranks,
+                    timeout=timeout,
+                    pg_options=get_nccl_options("dp_cp_gtp", nccl_comm_cfgs),
+                    group_desc="DATA_PARALLEL_GROUP_WITH_CP_WITH_GTP",
+                )
+                if rank in dp_cp_gtp_ranks:
+                    _DATA_PARALLEL_GROUP_WITH_CP_WITH_GTP = group
+
+                if num_distributed_optimizer_instances > 1:
+                    assert len(dp_cp_gtp_ranks) % num_distributed_optimizer_instances == 0, (
+                        f"DP-CP minus GTP peers size ({len(dp_cp_gtp_ranks)}) must be "
+                        f"divisible by num_distributed_optimizer_instances "
+                        f"({num_distributed_optimizer_instances})"
+                    )
+                    intra_partial_size = len(dp_cp_gtp_ranks) // num_distributed_optimizer_instances
+                    for i in range(num_distributed_optimizer_instances):
+                        chunk = dp_cp_gtp_ranks[
+                            i * intra_partial_size : (i + 1) * intra_partial_size
+                        ]
+                        intra_group = create_group(
+                            chunk,
+                            timeout=timeout,
+                            pg_options=get_nccl_options("intra_dp_cp_gtp", nccl_comm_cfgs),
+                            group_desc="INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP_WITH_GTP",
+                        )
+                        if rank in chunk:
+                            _INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP_WITH_GTP = intra_group
+        if num_distributed_optimizer_instances == 1:
+            _INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP_WITH_GTP = (
+                _DATA_PARALLEL_GROUP_WITH_CP_WITH_GTP
+            )
+    else:
+        _DATA_PARALLEL_GROUP_WITH_GTP = _DATA_PARALLEL_GROUP
+        _DATA_PARALLEL_GROUP_WITH_CP_WITH_GTP = _DATA_PARALLEL_GROUP_WITH_CP
+        _INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP_WITH_GTP = (
+            _INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP
+        )
+
     # Build the context-parallel groups.
     global _CONTEXT_PARALLEL_GROUP
     global _CONTEXT_PARALLEL_GLOBAL_RANKS
@@ -980,19 +1123,54 @@ def initialize_model_parallel(
                 _HIERARCHICAL_CONTEXT_PARALLEL_GROUPS = hierarchical_groups
 
     # Build the model-parallel groups.
+    # Model parallel includes TP, GTP, and PP. Since GTP overlaps with CP-DP (not in the
+    # RankGenerator), we build model parallel groups by merging 'tp-pp' groups across GTP peers.
     global _MODEL_PARALLEL_GROUP
     global _MODEL_PARALLEL_GLOBAL_RANKS
     assert _MODEL_PARALLEL_GROUP is None, 'model parallel group is already initialized'
-    for ranks in decoder_rank_generator.get_ranks('tp-pp'):
-        group = create_group(
-            ranks,
-            timeout=timeout,
-            pg_options=get_nccl_options("mp", nccl_comm_cfgs),
-            group_desc="MODEL_PARALLEL_GROUP",
-        )
-        if rank in ranks:
-            _MODEL_PARALLEL_GROUP = group
-            _MODEL_PARALLEL_GLOBAL_RANKS = ranks
+    if gtp_remat_size == 1:
+        # No GTP — model parallel is just tp-pp
+        for ranks in decoder_rank_generator.get_ranks('tp-pp'):
+            group = create_group(
+                ranks,
+                timeout=timeout,
+                pg_options=get_nccl_options("mp", nccl_comm_cfgs),
+                group_desc="MODEL_PARALLEL_GROUP",
+            )
+            if rank in ranks:
+                _MODEL_PARALLEL_GROUP = group
+                _MODEL_PARALLEL_GLOBAL_RANKS = ranks
+    else:
+        # With GTP: merge tp-pp groups across GTP peers.
+        # Build a mapping from each rank to its tp-pp group.
+        tp_pp_groups = decoder_rank_generator.get_ranks('tp-pp')
+        rank_to_tp_pp = {}
+        for tp_pp_ranks in tp_pp_groups:
+            for r in tp_pp_ranks:
+                rank_to_tp_pp[r] = tp_pp_ranks
+
+        # For each set of GTP peers, union their tp-pp groups to form model parallel groups.
+        model_parallel_groups_set = set()
+        for cp_dp_ranks in decoder_rank_generator.get_ranks('cp-dp'):
+            for i in range(0, len(cp_dp_ranks), gtp_remat_size):
+                gtp_ranks = cp_dp_ranks[i : i + gtp_remat_size]
+                # Merge tp-pp groups of all GTP peers
+                mp_ranks = []
+                for gtp_r in gtp_ranks:
+                    mp_ranks.extend(rank_to_tp_pp[gtp_r])
+                mp_ranks = sorted(set(mp_ranks))
+                mp_key = tuple(mp_ranks)
+                if mp_key not in model_parallel_groups_set:
+                    model_parallel_groups_set.add(mp_key)
+                    group = create_group(
+                        list(mp_ranks),
+                        timeout=timeout,
+                        pg_options=get_nccl_options("mp", nccl_comm_cfgs),
+                        group_desc="MODEL_PARALLEL_GROUP",
+                    )
+                    if rank in mp_ranks:
+                        _MODEL_PARALLEL_GROUP = group
+                        _MODEL_PARALLEL_GLOBAL_RANKS = list(mp_ranks)
 
     # Build the tensor model-parallel groups.
     global _TENSOR_MODEL_PARALLEL_GROUP
@@ -1167,6 +1345,26 @@ def initialize_model_parallel(
             _TENSOR_AND_CONTEXT_PARALLEL_GROUP = group
 
     ### Expert-related parallel groups initialization
+    # Build the expert generalized tensor parallel group
+    # Expert GTP overlaps with the expert DP domain (experts don't use CP).
+    global _EXPERT_GENERALIZED_TENSOR_PARALLEL_REMAT_GROUP
+    global _EXPERT_GENERALIZED_TENSOR_PARALLEL_REMAT_GLOBAL_RANKS
+    assert (
+        _EXPERT_GENERALIZED_TENSOR_PARALLEL_REMAT_GROUP is None
+    ), 'Expert generalized tensor parallel group is already initialized'
+    for dp_ranks in expert_decoder_rank_generator.get_ranks('dp'):
+        for i in range(0, len(dp_ranks), expert_gtp_remat_size):
+            egtp_ranks = dp_ranks[i : i + expert_gtp_remat_size]
+            group = create_group(
+                egtp_ranks,
+                timeout=timeout,
+                pg_options=get_nccl_options("expt_gtp", nccl_comm_cfgs),
+                group_desc="EXPERT_GENERALIZED_TENSOR_PARALLEL_REMAT_GROUP",
+            )
+            if rank in egtp_ranks:
+                _EXPERT_GENERALIZED_TENSOR_PARALLEL_REMAT_GROUP = group
+                _EXPERT_GENERALIZED_TENSOR_PARALLEL_REMAT_GLOBAL_RANKS = egtp_ranks
+
     # Build the expert model parallel group
     global _EXPERT_MODEL_PARALLEL_GROUP, _EXPERT_MODEL_PARALLEL_RANKS
     assert _EXPERT_MODEL_PARALLEL_GROUP is None, 'Expert parallel group is already initialized'
@@ -1307,6 +1505,58 @@ def initialize_model_parallel(
         else:
             _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP = _EXPERT_DATA_PARALLEL_GROUP
             _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP_GLOO = _EXPERT_DATA_PARALLEL_GROUP_GLOO
+    # Build expert DP group with expert generalized tensor parallel accounted for.
+    global _EXPERT_DATA_PARALLEL_GROUP_WITH_GTP
+    global _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP_WITH_GTP
+    if expert_gtp_remat_size > 1:
+        # Build rank→expert_gtp_rank mapping.
+        rank_to_expert_gtp_rank = {}
+        for dp_ranks in expert_decoder_rank_generator.get_ranks('dp'):
+            for i in range(0, len(dp_ranks), expert_gtp_remat_size):
+                egtp_chunk = dp_ranks[i : i + expert_gtp_remat_size]
+                for egtp_rank_idx, r in enumerate(egtp_chunk):
+                    rank_to_expert_gtp_rank[r] = egtp_rank_idx
+
+        # Create one group per (expert_dp_group, expert_gtp_rank) pair (collective).
+        for dp_ranks in expert_decoder_rank_generator.get_ranks('dp'):
+            for egtp_rank_val in range(expert_gtp_remat_size):
+                edp_gtp_ranks = [r for r in dp_ranks if rank_to_expert_gtp_rank[r] == egtp_rank_val]
+                group = create_group(
+                    edp_gtp_ranks,
+                    timeout=timeout,
+                    pg_options=get_nccl_options("ep_dp_gtp", nccl_comm_cfgs),
+                    group_desc="EXPERT_DATA_PARALLEL_GROUP_WITH_GTP",
+                )
+                if rank in edp_gtp_ranks:
+                    _EXPERT_DATA_PARALLEL_GROUP_WITH_GTP = group
+
+                if num_distributed_optimizer_instances > 1:
+                    assert len(edp_gtp_ranks) % num_distributed_optimizer_instances == 0, (
+                        f"Expert DP minus EGTP peers size ({len(edp_gtp_ranks)}) must be "
+                        f"divisible by num_distributed_optimizer_instances "
+                        f"({num_distributed_optimizer_instances})"
+                    )
+                    intra_partial_size = len(edp_gtp_ranks) // num_distributed_optimizer_instances
+                    for i in range(num_distributed_optimizer_instances):
+                        chunk = edp_gtp_ranks[i * intra_partial_size : (i + 1) * intra_partial_size]
+                        intra_group = create_group(
+                            chunk,
+                            timeout=timeout,
+                            pg_options=get_nccl_options("intra_ep_dp_gtp", nccl_comm_cfgs),
+                            group_desc="INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP_WITH_GTP",
+                        )
+                        if rank in chunk:
+                            _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP_WITH_GTP = intra_group
+        if num_distributed_optimizer_instances == 1:
+            _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP_WITH_GTP = (
+                _EXPERT_DATA_PARALLEL_GROUP_WITH_GTP
+            )
+    else:
+        _EXPERT_DATA_PARALLEL_GROUP_WITH_GTP = _EXPERT_DATA_PARALLEL_GROUP
+        _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP_WITH_GTP = (
+            _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP
+        )
+
     ### End of expert related parallel groups initialization
 
     # build the intra distributed optimizer instance group
@@ -1455,6 +1705,42 @@ def get_tensor_model_parallel_group(check_initialized=True):
     return _TENSOR_MODEL_PARALLEL_GROUP
 
 
+def get_generalized_tensor_parallel_remat_group(check_initialized=True):
+    """Get the parameter-sharding group the caller rank belongs to."""
+    if check_initialized:
+        assert (
+            _GENERALIZED_TENSOR_PARALLEL_REMAT_GROUP is not None
+        ), "generalized tensor parallel group is not initialized"
+    return _GENERALIZED_TENSOR_PARALLEL_REMAT_GROUP
+
+
+def get_generalized_tensor_parallel_remat_world_size():
+    """Return world size for the parameter-sharding group."""
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        group = get_generalized_tensor_parallel_remat_group(check_initialized=False)
+        return group.size() if group is not None else 0
+    else:
+        return 0
+
+
+def get_generalized_tensor_parallel_remat_rank():
+    """Return caller's rank in the parameter-sharding group."""
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        group = get_generalized_tensor_parallel_remat_group(check_initialized=False)
+        return group.rank() if group is not None else 0
+    else:
+        return 0
+
+
+def get_generalized_tensor_parallel_remat_global_ranks(check_initialized=True):
+    """Get all global ranks of the parameter-sharding group that the caller rank belongs to."""
+    if check_initialized:
+        assert (
+            _GENERALIZED_TENSOR_PARALLEL_REMAT_GLOBAL_RANKS is not None
+        ), "generalized tensor parallel group is not initialized"
+    return _GENERALIZED_TENSOR_PARALLEL_REMAT_GLOBAL_RANKS
+
+
 def get_pipeline_model_parallel_group(check_initialized=True):
     """Get the pipeline-model-parallel group the caller rank belongs to."""
     if check_initialized:
@@ -1464,8 +1750,33 @@ def get_pipeline_model_parallel_group(check_initialized=True):
     return _PIPELINE_MODEL_PARALLEL_GROUP
 
 
-def get_data_parallel_group(with_context_parallel=False, partial_data_parallel=False):
-    """Get the data-parallel group the caller rank belongs to."""
+def get_data_parallel_group(
+    with_context_parallel=False, with_gtp=False, partial_data_parallel=False
+):
+    """Get the data-parallel group the caller rank belongs to.
+
+    Args:
+        with_context_parallel: If True, include context-parallel ranks in the group.
+        with_gtp: If True, return only the true weight-replica ranks (exclude GTP peers).
+        partial_data_parallel: If True, return partial DP group (requires with_context_parallel).
+    """
+    if with_gtp:
+        if with_context_parallel:
+            if partial_data_parallel:
+                assert (
+                    _INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP_WITH_GTP is not None
+                ), "Intra partial data parallel group with CP and GTP is not initialized"
+                return _INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP_WITH_GTP
+            assert (
+                _DATA_PARALLEL_GROUP_WITH_CP_WITH_GTP is not None
+            ), "data parallel group with CP and GTP is not initialized"
+            return _DATA_PARALLEL_GROUP_WITH_CP_WITH_GTP
+        else:
+            assert partial_data_parallel is False, "Partial DP for Optimizer needs to include CP"
+            assert (
+                _DATA_PARALLEL_GROUP_WITH_GTP is not None
+            ), "data parallel group with generalized tensor parallel is not initialized"
+            return _DATA_PARALLEL_GROUP_WITH_GTP
     if with_context_parallel:
         if partial_data_parallel:
             assert (
@@ -1482,8 +1793,11 @@ def get_data_parallel_group(with_context_parallel=False, partial_data_parallel=F
         return _DATA_PARALLEL_GROUP
 
 
-def get_data_parallel_group_gloo(with_context_parallel=False, partial_data_parallel=False):
+def get_data_parallel_group_gloo(
+    with_context_parallel=False, with_gtp=False, partial_data_parallel=False
+):
     """Get the Gloo data-parallel group the caller rank belongs to."""
+    assert not with_gtp, "GTP does not support Gloo data-parallel groups"
     if with_context_parallel:
         if partial_data_parallel:
             assert (
@@ -1788,14 +2102,18 @@ def get_pipeline_model_parallel_prev_rank():
     return _PIPELINE_GLOBAL_RANKS[(rank_in_pipeline - 1) % world_size]
 
 
-def get_data_parallel_world_size(with_context_parallel=False, partial_data_parallel=False):
+def get_data_parallel_world_size(
+    with_context_parallel=False, with_gtp=False, partial_data_parallel=False
+):
     """Return world size for the data parallel group."""
     global _MPU_DATA_PARALLEL_WORLD_SIZE
     if _MPU_DATA_PARALLEL_WORLD_SIZE is not None:
         return _MPU_DATA_PARALLEL_WORLD_SIZE
     if torch.distributed.is_available() and torch.distributed.is_initialized():
         return get_data_parallel_group(
-            with_context_parallel=with_context_parallel, partial_data_parallel=partial_data_parallel
+            with_context_parallel=with_context_parallel,
+            with_gtp=with_gtp,
+            partial_data_parallel=partial_data_parallel,
         ).size()
     else:
         return 0
@@ -1807,14 +2125,18 @@ def set_data_parallel_rank(rank):
     _MPU_DATA_PARALLEL_RANK = rank
 
 
-def get_data_parallel_rank(with_context_parallel=False, partial_data_parallel=False):
+def get_data_parallel_rank(
+    with_context_parallel=False, with_gtp=False, partial_data_parallel=False
+):
     """Return caller's rank in the data-parallel group."""
     global _MPU_DATA_PARALLEL_RANK
     if _MPU_DATA_PARALLEL_RANK is not None:
         return _MPU_DATA_PARALLEL_RANK
     if torch.distributed.is_available() and torch.distributed.is_initialized():
         return get_data_parallel_group(
-            with_context_parallel=with_context_parallel, partial_data_parallel=partial_data_parallel
+            with_context_parallel=with_context_parallel,
+            with_gtp=with_gtp,
+            partial_data_parallel=partial_data_parallel,
         ).rank()
     else:
         return 0
@@ -1853,6 +2175,42 @@ def get_tensor_and_context_parallel_rank():
 
 
 ### Expert-related parallel states functions
+def get_expert_generalized_tensor_parallel_remat_group(check_initialized=True):
+    """Get the expert-parameter-sharding group the caller rank belongs to."""
+    if check_initialized:
+        assert (
+            _EXPERT_GENERALIZED_TENSOR_PARALLEL_REMAT_GROUP is not None
+        ), "expert generalized tensor parallel group is not initialized"
+    return _EXPERT_GENERALIZED_TENSOR_PARALLEL_REMAT_GROUP
+
+
+def get_expert_generalized_tensor_parallel_remat_world_size():
+    """Return world size for the expert-parameter-sharding group."""
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        group = get_expert_generalized_tensor_parallel_remat_group(check_initialized=False)
+        return group.size() if group is not None else 0
+    else:
+        return 0
+
+
+def get_expert_generalized_tensor_parallel_remat_rank():
+    """Return caller's rank in the expert-parameter-sharding group."""
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        group = get_expert_generalized_tensor_parallel_remat_group(check_initialized=False)
+        return group.rank() if group is not None else 0
+    else:
+        return 0
+
+
+def get_expert_generalized_tensor_parallel_remat_global_ranks(check_initialized=True):
+    """Get all global ranks of the expert-parameter-sharding group that the caller rank belongs to."""
+    if check_initialized:
+        assert (
+            _EXPERT_GENERALIZED_TENSOR_PARALLEL_REMAT_GLOBAL_RANKS is not None
+        ), "expert generalized tensor parallel group is not initialized"
+    return _EXPERT_GENERALIZED_TENSOR_PARALLEL_REMAT_GLOBAL_RANKS
+
+
 def get_expert_model_parallel_group(check_initialized=True):
     """Get the expert-model-parallel group the caller rank belongs to."""
     if check_initialized:
@@ -1983,8 +2341,23 @@ def get_expert_tensor_model_pipeline_parallel_group(check_initialized=True):
     return _EXPERT_TENSOR_MODEL_PIPELINE_PARALLEL_GROUP
 
 
-def get_expert_data_parallel_group(check_initialized=True, partial_expert_data_parallel=False):
+def get_expert_data_parallel_group(
+    check_initialized=True, with_gtp=False, partial_expert_data_parallel=False
+):
     """Get expert data parallel group."""
+    if with_gtp:
+        if partial_expert_data_parallel:
+            if check_initialized:
+                assert _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP_WITH_GTP is not None, (
+                    "Intra partial expert data parallel group with generalized tensor "
+                    "parallel is not initialized"
+                )
+            return _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP_WITH_GTP
+        if check_initialized:
+            assert (
+                _EXPERT_DATA_PARALLEL_GROUP_WITH_GTP is not None
+            ), "Expert data parallel group with generalized tensor parallel is not initialized"
+        return _EXPERT_DATA_PARALLEL_GROUP_WITH_GTP
     if partial_expert_data_parallel:
         if check_initialized:
             assert (
@@ -1999,8 +2372,9 @@ def get_expert_data_parallel_group(check_initialized=True, partial_expert_data_p
         return _EXPERT_DATA_PARALLEL_GROUP
 
 
-def get_expert_data_parallel_group_gloo(partial_expert_data_parallel=False):
+def get_expert_data_parallel_group_gloo(with_gtp=False, partial_expert_data_parallel=False):
     """Get expert data parallel group-gloo."""
+    assert not with_gtp, "EGTP does not support Gloo expert-data-parallel groups"
     if partial_expert_data_parallel:
         assert (
             _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP_GLOO is not None
@@ -2082,6 +2456,7 @@ def get_all_ranks():
     pipeline-model-parallel and expert-model-parallel groups."""
     ranks = [
         get_tensor_model_parallel_rank(),
+        get_generalized_tensor_parallel_remat_rank(),
         get_data_parallel_rank(),
         get_context_parallel_rank(),
         get_pipeline_model_parallel_rank(),
@@ -2098,14 +2473,29 @@ def destroy_model_parallel():
     global _TENSOR_MODEL_PARALLEL_GROUP
     _TENSOR_MODEL_PARALLEL_GROUP = None
 
+    global _GENERALIZED_TENSOR_PARALLEL_REMAT_GROUP
+    _GENERALIZED_TENSOR_PARALLEL_REMAT_GROUP = None
+
+    global _GENERALIZED_TENSOR_PARALLEL_REMAT_GLOBAL_RANKS
+    _GENERALIZED_TENSOR_PARALLEL_REMAT_GLOBAL_RANKS = None
+
     global _PIPELINE_MODEL_PARALLEL_GROUP
     _PIPELINE_MODEL_PARALLEL_GROUP = None
 
     global _DATA_PARALLEL_GROUP
     _DATA_PARALLEL_GROUP = None
 
+    global _DATA_PARALLEL_GROUP_WITH_GTP
+    _DATA_PARALLEL_GROUP_WITH_GTP = None
+
     global _DATA_PARALLEL_GROUP_WITH_CP
     _DATA_PARALLEL_GROUP_WITH_CP = None
+
+    global _DATA_PARALLEL_GROUP_WITH_CP_WITH_GTP
+    _DATA_PARALLEL_GROUP_WITH_CP_WITH_GTP = None
+
+    global _INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP_WITH_GTP
+    _INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP_WITH_GTP = None
 
     global _CONTEXT_PARALLEL_GROUP
     _CONTEXT_PARALLEL_GROUP = None
@@ -2173,6 +2563,12 @@ def destroy_model_parallel():
     _DATA_PARALLEL_GROUP_WITH_CP_GLOO = None
 
     # Destroy parallel state related to expert parallelism.
+    global _EXPERT_GENERALIZED_TENSOR_PARALLEL_REMAT_GROUP
+    _EXPERT_GENERALIZED_TENSOR_PARALLEL_REMAT_GROUP = None
+
+    global _EXPERT_GENERALIZED_TENSOR_PARALLEL_REMAT_GLOBAL_RANKS
+    _EXPERT_GENERALIZED_TENSOR_PARALLEL_REMAT_GLOBAL_RANKS = None
+
     global _EXPERT_MODEL_PARALLEL_GROUP
     _EXPERT_MODEL_PARALLEL_GROUP = None
 
@@ -2199,6 +2595,12 @@ def destroy_model_parallel():
 
     global _EXPERT_DATA_PARALLEL_GROUP
     _EXPERT_DATA_PARALLEL_GROUP = None
+
+    global _EXPERT_DATA_PARALLEL_GROUP_WITH_GTP
+    _EXPERT_DATA_PARALLEL_GROUP_WITH_GTP = None
+
+    global _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP_WITH_GTP
+    _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP_WITH_GTP = None
 
     global _EXPERT_DATA_PARALLEL_GROUP_GLOO
     if (
