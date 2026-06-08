@@ -49,7 +49,7 @@ except ImportError:
     ("tp_size", "sp", "cp_size", "cp_comm_type"),
     [
         # cp_size=1: the CP path is inactive, so cp_comm_type choice is irrelevant.
-        # Cover the "fla" default and skip the "a2a" variants for brevity.
+        # Cover the "all_gather" default and skip the "a2a" variants for brevity.
         (1, False, 1, None),
         (2, False, 1, None),
         (2, True, 1, None),
@@ -57,9 +57,9 @@ except ImportError:
         (1, False, 2, "a2a"),
         (2, False, 2, "a2a"),
         (2, True, 2, "a2a"),
-        (1, False, 2, "fla"),
-        (2, False, 2, "fla"),
-        (2, True, 2, "fla"),
+        (1, False, 2, "all_gather"),
+        (2, False, 2, "all_gather"),
+        (2, True, 2, "all_gather"),
     ],
 )
 @pytest.mark.skipif(not HAVE_FLA, reason="FLA is not installed.")
@@ -80,13 +80,13 @@ class TestGatedDeltaNet:
         self.sp_size = tp_size if sp else 1
         self.cp_comm_type = cp_comm_type
         if self.cp_comm_type == "a2a":
-            self.cp_size_fla = 1
+            self.cp_size_all_gather = 1
             self.cp_size_a2a = self.cp_size
-        elif self.cp_comm_type == "fla":
-            self.cp_size_fla = self.cp_size
+        elif self.cp_comm_type == "all_gather":
+            self.cp_size_all_gather = self.cp_size
             self.cp_size_a2a = 1
         elif self.cp_size == 1:
-            self.cp_size_fla = 1
+            self.cp_size_all_gather = 1
             self.cp_size_a2a = 1
         else:
             raise ValueError(f"Invalid CP communication type: {self.cp_comm_type}")
@@ -142,7 +142,9 @@ class TestGatedDeltaNet:
     def test_gpu_forward(self):
         gdn = self.gdn
 
-        micro_batch_size = 1 if (self.cp_comm_type == "fla" and self.cp_size > 1) else 2
+        micro_batch_size = (
+            1 if (self.cp_comm_type == "all_gather" and self.cp_size > 1) else 2
+        )
         seq_length = 64
         hidden_states = torch.ones(
             (seq_length // self.sp_size // self.cp_size, micro_batch_size, gdn.config.hidden_size),
@@ -237,8 +239,8 @@ class TestGatedDeltaNet:
     def test_gpu_forward_thd_correctness(self):
         if self.sp_size > 1:
             pytest.skip("Sequence parallel is not supported for this test case.")
-        if self.cp_size > 1 and self.cp_comm_type == "fla":
-            pytest.skip("FLA CP is not supported for this test case.")
+        if self.cp_size > 1 and self.cp_comm_type == "all_gather":
+            pytest.skip("All-gather CP is not supported for this test case.")
 
         atol, rtol = 3e-4, 3e-4
 
@@ -282,8 +284,8 @@ class TestGatedDeltaNet:
     def test_gpu_forward_thd_padding_correctness(self):
         if self.sp_size > 1:
             pytest.skip("Sequence parallel is not supported for this test case.")
-        if self.cp_size > 1 and self.cp_comm_type == "fla":
-            pytest.skip("FLA CP is not supported for this test case.")
+        if self.cp_size > 1 and self.cp_comm_type == "all_gather":
+            pytest.skip("All-gather CP is not supported for this test case.")
 
         atol, rtol = 3e-4, 3e-4
         sequence_length = 32
@@ -382,9 +384,9 @@ class TestGDNCuSeqlensResolve:
         (1, False, 2, "a2a"),  # A2A CP
         (2, False, 2, "a2a"),  # TP w/o SP + A2A CP
         (2, True, 2, "a2a"),  # TP w/ SP + A2A CP
-        (1, False, 2, "fla"),  # FLA CP
-        (2, False, 2, "fla"),  # TP w/o SP + FLA CP
-        (2, True, 2, "fla"),  # TP w/ SP + FLA CP
+        (1, False, 2, "all_gather"),  # All-gather CP
+        (2, False, 2, "all_gather"),  # TP w/o SP + all-gather CP
+        (2, True, 2, "all_gather"),  # TP w/ SP + all-gather CP
     ],
 )
 @pytest.mark.skipif(not HAVE_FLA, reason="FLA is not installed.")
@@ -435,6 +437,6 @@ def test_parallel_gated_delta_net_correctness(
         cp=cp,
         seed=123,
         sequence_length=256,
-        micro_batch_size=1 if (cp_comm_type == "fla" and cp > 1) else 4,
+        micro_batch_size=1 if (cp_comm_type == "all_gather" and cp > 1) else 4,
         sequence_packing=sequence_packing,
     )

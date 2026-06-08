@@ -234,14 +234,14 @@ class GatedDeltaNet(MegatronModule):
             tp_group=self.pg_collection.tp,
         )
 
-        # Cache for CP context objects built by FLA. Rebuilding these per-forward
+        # Cache for CP context objects consumed by FLA kernels. Rebuilding these per-forward
         # is unsafe under CUDA graph capture because build_cp_context allocates
         # fresh tensors whose memory pointers are baked into the captured graph;
         # on the next call those tensors are reallocated, leaving the replayed
         # graph pointing at stale memory. For non-packed (SBHD) input the
         # cu_seqlens is fully determined by the (static) global sequence length,
         # so we cache the (cu_seqlens, cp_context) pair keyed on seq_len_global.
-        self._fla_cp_context_cache = {}
+        self._all_gather_cp_context_cache = {}
 
         self.reset_parameters()
 
@@ -299,33 +299,33 @@ class GatedDeltaNet(MegatronModule):
 
         inference_context = deprecate_inference_params(inference_context, inference_params)
 
-        # Route the CP group to either the A2A (Ulysses-style) path or the FLA
-        # CP-kernel path according to config.linear_cp_comm_type. The two paths
+        # Route the CP group to either the A2A (Ulysses-style) path or the all-gather
+        # CP path according to config.linear_cp_comm_type. The two paths
         # are mutually exclusive — whichever one is active owns the full CP
         # group, and the other is given a size-1 group (None). The unused-path
         # helpers already treat a None group as size 1, avoiding a costly and
         # CUDA-graph-unsafe `torch.distributed.new_group` on every forward.
         cp_group = pg_collection.cp if pg_collection is not None else self.pg_collection.cp
-        if self.config.linear_cp_comm_type == "fla":
-            cp_group_fla = cp_group
+        if self.config.linear_cp_comm_type == "all_gather":
+            cp_group_all_gather = cp_group
             cp_group_a2a = None
         elif self.config.linear_cp_comm_type == "a2a":
-            cp_group_fla = None
+            cp_group_all_gather = None
             cp_group_a2a = cp_group
         elif self.pg_collection.cp.size() == 1:
-            cp_group_fla = None
+            cp_group_all_gather = None
             cp_group_a2a = None
         else:
             raise ValueError(
                 f"Unsupported linear_cp_comm_type {self.config.linear_cp_comm_type!r}; "
-                "expected 'a2a' or 'fla'."
+                "expected 'a2a' or 'all_gather'."
             )
-        cp_size_fla = cp_group_fla.size() if cp_group_fla is not None else 1
+        cp_size_all_gather = cp_group_all_gather.size() if cp_group_all_gather is not None else 1
         cp_size_a2a = cp_group_a2a.size() if cp_group_a2a is not None else 1
 
         seq_len_local, batch, _ = hidden_states.shape
         seq_len_post_a2a = seq_len_local * self.sp_size * cp_size_a2a
-        seq_len_global = seq_len_post_a2a * cp_size_fla
+        seq_len_global = seq_len_post_a2a * cp_size_all_gather
 
         if inference_context is not None:
             assert (
@@ -369,55 +369,60 @@ class GatedDeltaNet(MegatronModule):
             cu_seqlens_q = None
             cu_seqlens_kv = None
 
-        if cp_size_fla > 1:
+        if cp_size_all_gather > 1:
             if cu_seqlens_q is None:
                 # Non-packed input: the only source of cu_seqlens is the static
                 # global sequence length. Cache both the cu_seqlens tensor and
-                # the resulting FLA CP context so we don't reallocate them on
+                # the resulting all-gather CP context so we don't reallocate them on
                 # every forward — those reallocations break CUDA graph capture.
-                cached = self._fla_cp_context_cache.get(seq_len_global)
+                cached = self._all_gather_cp_context_cache.get(seq_len_global)
                 if cached is None:
                     cached_cu_seqlens = torch.tensor(
                         [0, seq_len_global], device=torch.cuda.current_device(), dtype=torch.long
                     )
                     cached_ctx = build_cp_context(
                         cu_seqlens=cached_cu_seqlens,
-                        group=cp_group_fla,
+                        group=cp_group_all_gather,
                         conv1d_kernel_size=self.conv_kernel_dim,
                     )
                     cached = (cached_cu_seqlens, cached_ctx)
-                    self._fla_cp_context_cache[seq_len_global] = cached
-                cu_seqlens_q, fla_cp_context = cached
+                    self._all_gather_cp_context_cache[seq_len_global] = cached
+                cu_seqlens_q, all_gather_cp_context = cached
             else:
-                fla_cp_context = build_cp_context(
+                all_gather_cp_context = build_cp_context(
                     cu_seqlens=cu_seqlens_q,
-                    group=cp_group_fla,
+                    group=cp_group_all_gather,
                     conv1d_kernel_size=self.conv_kernel_dim,
                 )
         else:
-            fla_cp_context = None
+            all_gather_cp_context = None
 
         # Input projection
         nvtx_range_push(suffix="in_proj")
         qkvzba, _ = self.in_proj(hidden_states)
         nvtx_range_pop(suffix="in_proj")
 
-        # FLA CP expects the contiguous-time chunk layout (rank r holds chunks
+        # All-gather CP expects the contiguous-time chunk layout (rank r holds chunks
         # [2r, 2r+1]) inside conv1d / chunk_gated_delta_rule, while Megatron
         # feeds us the zigzag attention-load-balanced layout (rank r holds
         # [r, 2*cp-r-1]). Reshuffle chunks over the CP group with a single
         # all-to-all — no full-sequence gather required.
-        if cp_size_fla > 1:
+        if cp_size_all_gather > 1:
             nvtx_range_push(suffix="zigzag_to_contiguous")
             if packed_seq_params is not None and packed_seq_params.qkv_format == 'thd':
-                local_cu_seqlens = cu_seqlens_q // cp_size_fla
+                local_cu_seqlens = cu_seqlens_q // cp_size_all_gather
                 unpacked = _unpack_sequence(qkvzba, local_cu_seqlens, dim=0)
                 qkvzba = torch.cat(
-                    [zigzag_to_contiguous_chunks(u, cp_group_fla, seq_dim=0) for u in unpacked],
+                    [
+                        zigzag_to_contiguous_chunks(u, cp_group_all_gather, seq_dim=0)
+                        for u in unpacked
+                    ],
                     dim=0,
                 )
             else:
-                qkvzba = zigzag_to_contiguous_chunks(qkvzba, cp_group_fla, seq_dim=0)
+                qkvzba = zigzag_to_contiguous_chunks(
+                    qkvzba, cp_group_all_gather, seq_dim=0
+                )
             nvtx_range_pop(suffix="zigzag_to_contiguous")
 
         # CP All to All: CP to HP
@@ -526,7 +531,7 @@ class GatedDeltaNet(MegatronModule):
                 initial_state=None,
                 output_final_state=False,
                 cu_seqlens=cu_seqlens_q,
-                cp_context=fla_cp_context,
+                cp_context=all_gather_cp_context,
             )
         nvtx_range_pop(suffix="conv1d")
 
@@ -555,7 +560,7 @@ class GatedDeltaNet(MegatronModule):
             output_final_state=False,
             use_qk_l2norm_in_kernel=False,
             cu_seqlens=cu_seqlens_q,
-            cp_context=fla_cp_context,
+            cp_context=all_gather_cp_context,
         )
         nvtx_range_pop(suffix="gated_delta_rule")
 
@@ -572,20 +577,22 @@ class GatedDeltaNet(MegatronModule):
         # Inverse of the zigzag -> contiguous reshuffle performed before conv1d.
         # Restores the Megatron attention-load-balanced layout that downstream
         # layers and loss computation expect.
-        if cp_size_fla > 1:
+        if cp_size_all_gather > 1:
             nvtx_range_push(suffix="contiguous_to_zigzag")
             if packed_seq_params is not None and packed_seq_params.qkv_format == 'thd':
-                local_cu_seqlens = cu_seqlens_q // cp_size_fla
+                local_cu_seqlens = cu_seqlens_q // cp_size_all_gather
                 unpacked = _unpack_sequence(norm_out, local_cu_seqlens, dim=0)
                 norm_out = torch.cat(
                     [
-                        contiguous_to_zigzag_chunks(u, cp_group=cp_group_fla, seq_dim=0)
+                        contiguous_to_zigzag_chunks(u, cp_group=cp_group_all_gather, seq_dim=0)
                         for u in unpacked
                     ],
                     dim=0,
                 )
             else:
-                norm_out = contiguous_to_zigzag_chunks(norm_out, cp_group=cp_group_fla, seq_dim=0)
+                norm_out = contiguous_to_zigzag_chunks(
+                    norm_out, cp_group=cp_group_all_gather, seq_dim=0
+                )
             nvtx_range_pop(suffix="contiguous_to_zigzag")
 
         # CP all to all: HP to CP
@@ -1042,10 +1049,10 @@ def zigzag_to_contiguous_chunks(
     x: torch.Tensor, cp_group: torch.distributed.ProcessGroup, seq_dim: int = 0
 ) -> torch.Tensor:
     """Permute chunks across the CP group from the Megatron zigzag layout to
-    FLA's contiguous-time layout.
+    the contiguous-time layout used by the all-gather CP path.
 
     In the zigzag (attention load-balanced) layout, rank ``r`` holds global
-    chunks ``[r, 2*cp-r-1]`` of size ``T/(2*cp)``. The FLA-CP-aware ops
+    chunks ``[r, 2*cp-r-1]`` of size ``T/(2*cp)``. The CP-aware linear ops
     instead expect the contiguous-time layout where rank ``r`` holds
     ``[2r, 2r+1]``. Since the permutation is at the chunk level, a single
     all-to-all of chunks realizes the reshuffle — no full-sequence gather
